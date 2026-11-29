@@ -14,7 +14,7 @@ func _parse_extends_type() -> GateAST._TypeRef:
 		tr.at(t.line, t.col)
 		tr.name = q + t.value + q
 		tr.is_path_literal = true
-		while _check_op(".") and _peek(1).type == GateLexer._T.IDENT:
+		while _check_op(".") and _is_name_token(_peek(1)):
 			_advance()
 			tr.name += "." + _advance().value
 		return tr
@@ -55,7 +55,7 @@ func _parse_type() -> GateAST._TypeRef:
 				"write `%s`, or turn on Project Settings > Gate > Features > Shorthand Types"
 					% GateTypes.SHORTHAND[t.name])
 			t.name = "Variant"
-		while _check_op(".") and _peek(1).type == GateLexer._T.IDENT:
+		while _check_op(".") and _is_name_token(_peek(1)):
 			_advance()
 			t.name += "." + _advance().value
 		if (_check_op("<") or _check_op("<<")) and not _never_generic(t.name) \
@@ -542,8 +542,7 @@ static func mangle_generic(t: GateAST._TypeRef) -> String:
 				one += "_arr"
 			parts.append(one)
 			continue
-		one = (g.name if GateTypes.PACKED.has(g.name) \
-			else GateTypes.canonical(g.name)).replace(".", "_")
+		one = _mangle_width(g.name).replace(".", "_")
 		if g.is_union() or g.is_tuple() or g.is_func_type or g.is_dict() or g.is_set():
 			one = _mangle_shape(g)
 		for _d in g.array_depth:
@@ -554,7 +553,7 @@ static func mangle_generic(t: GateAST._TypeRef) -> String:
 		if g.nullable:
 			one += "_opt"
 		parts.append(one)
-	return "__%s_%s" % [t.name, "_".join(parts)]
+	return "__%s_%s" % [_mangle_ident(t.name), "_".join(parts)]
 
 
 static func _mangle_shape(g: GateAST._TypeRef) -> String:
@@ -569,10 +568,13 @@ static func _mangle_shape(g: GateAST._TypeRef) -> String:
 	else:
 		for k in (g.tuple_elems if g.is_tuple() else g.callable_params):
 			ps.append(_mangle_part(k))
-	var s: String = head + "_" + "_".join(ps)
+	var count: int = ps.size()
 	if g.is_func_type:
-		s += "__" + _mangle_part(g.callable_return)
-	return s
+		ps.append(_mangle_part(g.callable_return))
+	# The element count belongs in the head: elements join with "_" and nothing else marked
+	# where one ended, so `<<int, str>, float, bool>` and `<<int, str, float>, bool>` were
+	# one class.
+	return "%s%d_%s" % [head, count, "_".join(ps)]
 
 
 static func union_parts(g: GateAST._TypeRef) -> PackedStringArray:
@@ -591,13 +593,87 @@ static func union_parts(g: GateAST._TypeRef) -> PackedStringArray:
 static func _mangle_part(k: GateAST._TypeRef) -> String:
 	if k == null:
 		return "Variant"
-	var one: String = GateTypes.canonical(k.name).replace(".", "_")
 	if not k.generic_args.is_empty():
-		one = mangle_generic(k)
-	elif k.is_union() or k.is_tuple() or k.is_func_type or k.is_dict() or k.is_set():
+		# The same boundary marker `mangle_generic` uses. A trailing "_opt" here cannot say
+		# which level the `?` belongs to, so `{int, Inner<int>?}` and `{int, Inner<int?>}`
+		# were one class.
+		var nest: String = "G%d" % (1 if k.nullable else 0) + mangle_generic(k)
+		for _n in k.array_depth:
+			nest += "_arr"
+		return nest
+	var one: String = GateTypes.canonical(k.name).replace(".", "_")
+	if k.is_union() or k.is_tuple() or k.is_func_type or k.is_dict() or k.is_set():
 		one = _mangle_shape(k)
 	for _d in k.array_depth:
 		one += "_arr"
 	if k.nullable:
 		one += "_opt"
+	return one
+
+
+## An underscore in the *template's* name is doubled, so the single underscore that
+## separates it from the first type argument is always a boundary. `class Pair<A, B>`
+## with (int, float) and `class Pair_int<B>` with (float) were both `__Pair_int_float`.
+##
+## Type arguments are deliberately not escaped: a nested instantiation arrives here as an
+## already-mangled name, so escaping one would double its underscores again at every
+## level of forwarding. `generic_sig` is the backstop for what is left - `Pair<A_B, C>`
+## against `Pair<A, B_C>` is reported rather than silently shared.
+static func _mangle_ident(name: String) -> String:
+	return name.replace("_", "__").replace(".", "_")
+
+
+## The name a type argument contributes: canonical, so `Box<str>` and `Box<String>` are one
+## class, except where the written width-explicit name picks a different packed array.
+## `i64`/`f64` do; `i32`/`f32` do not, and two classes with identical bodies are not
+## interchangeable to Godot.
+static func _mangle_width(name: String) -> String:
+	var canon: String = GateTypes.canonical(name)
+	if not GateTypes.PACKED.has(name):
+		return canon
+	if String(GateTypes.PACKED.get(name, "")) == String(GateTypes.PACKED.get(canon, "")):
+		return canon
+	return name
+
+
+## One instantiation, written with punctuation no identifier can hold, so two of these
+## compare equal only when they really are the same type. The mangled name is readable and
+## so not injective; this is what the emitter's collision guard compares.
+static func generic_sig(t: GateAST._TypeRef) -> String:
+	var parts: PackedStringArray = PackedStringArray()
+	for g in t.generic_args:
+		parts.append(_sig_part(g, true))
+	return "%s<%s>" % [t.name, ",".join(parts)]
+
+
+static func _sig_part(k: GateAST._TypeRef, width: bool) -> String:
+	if k == null:
+		return "Variant"
+	var one: String
+	if not k.generic_args.is_empty():
+		one = generic_sig(k)
+	elif k.is_dict():
+		one = "{%s:%s}" % [_sig_part(k.dict_key, false), _sig_part(k.dict_value, false)]
+	elif k.is_set():
+		one = "{%s}" % _sig_part(k.set_elem, false)
+	elif k.is_union():
+		one = "(%s)" % "|".join(union_parts(k))
+	elif k.is_tuple():
+		var ts: PackedStringArray = PackedStringArray()
+		for e in k.tuple_elems:
+			ts.append(_sig_part(e, false))
+		one = "<%s>" % ",".join(ts)
+	elif k.is_func_type:
+		var fs: PackedStringArray = PackedStringArray()
+		for fp in k.callable_params:
+			fs.append(_sig_part(fp, false))
+		one = "func(%s)->%s" % [",".join(fs), _sig_part(k.callable_return, false)]
+	elif width:
+		one = _mangle_width(k.name)
+	else:
+		one = GateTypes.canonical(k.name)
+	for _d in k.array_depth:
+		one += "[]"
+	if k.nullable:
+		one += "?"
 	return one

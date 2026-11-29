@@ -12,6 +12,17 @@ const CMP_OPS := {">": true, "<": true, ">=": true, "<=": true, "==": true, "!="
 const COND_HINT: String = ("conditions use a symbol, !, && , ||, parentheses, and a "
 	+ "comparison against GODOT_VERSION.")
 
+const DIRECTIVES := {"if": true, "elif": true, "else": true, "endif": true}
+
+const DIRECTIVE_HINT: String = ("the directives are @if, @elif, @else and @endif, each "
+	+ "lower case and followed by a space or the end of the line. Anything else is "
+	+ "ordinary code, and ordinary code inside a branch that is not taken is dropped.")
+
+## One level per `!` and per `(`. The four condition functions call each other, so a
+## level costs several GDScript frames and 255 parentheses already spend enough stack
+## for the engine to report `Stack underflow` while the compile still answers `ok`.
+const MAX_COND_DEPTH: int = 48
+
 
 class _Frame:
 	var line: int = 0
@@ -27,6 +38,8 @@ class _Frame:
 class _Cursor:
 	var toks: Array = []
 	var pos: int = 0
+	var depth: int = 0
+	var bombed: bool = false
 
 	func peek() -> Dictionary:
 		return toks[pos] if pos < toks.size() else {"kind": "eof", "value": ""}
@@ -43,7 +56,24 @@ static func has_directive(src: String) -> bool:
 	return src.contains("@if") or src.contains("@elif") or src.contains("@else") or src.contains("@endif")
 
 
-static func run(src: String, diags: GateDiagnostics, defines: Dictionary) -> String:
+
+## `blanked` is filled in two shapes, both of them int to int, and the sign tells them
+## apart. A positive key is a line number, and its value is the indent that line had
+## before it was blanked, so the parser can tell a body compiled out from an `@if` block
+## somewhere else entirely. A negative key `-L` says the `@if` on line L closed with an
+## `@endif` on the line its value names: that span contributed no token at all, which is
+## how the parser knows an annotation written above it lost the declaration it described.
+## Line numbers start at 1, so the two never collide.
+##
+## Leading whitespace of a line, so a blanked line can be told from one at another level.
+static func _indent_of(line: String) -> int:
+	var n: int = 0
+	while n < line.length() and (line[n] == "	" or line[n] == " "):
+		n += 1
+	return n
+
+static func run(src: String, diags: GateDiagnostics, defines: Dictionary,
+		blanked: Dictionary = {}) -> String:
 	if not has_directive(src):
 		return src
 	for msg in (defines.get(GateDefines.ERRORS_KEY, []) as Array):
@@ -56,6 +86,7 @@ static func run(src: String, diags: GateDiagnostics, defines: Dictionary) -> Str
 			# Inside a triple-quoted string: never a directive, but still ordinary code as far as
 			# blanking goes - an inactive frame blanks it exactly like any other line.
 			if not _active(stack):
+				blanked[i + 1] = _indent_of(lines[i])
 				lines[i] = ""
 			continue
 		# Stripped before _kind_of() looks at it: GDScript needs no space before a `#`, so
@@ -64,11 +95,19 @@ static func run(src: String, diags: GateDiagnostics, defines: Dictionary) -> Str
 		var trimmed: String = _strip_trailing_comment(lines[i].strip_edges())
 		var kind: String = _kind_of(trimmed)
 		if kind == "":
+			# A line that reads like a directive but is not one. Without this it is
+			# ordinary code, and ordinary code inside a branch that is not taken is
+			# blanked, so `@elseif` deleted a whole arm with nothing to show for it -
+			# in one build configuration only, since it needs the enclosing @if to be
+			# false. SYNTAX.md promises a typo never silently drops code.
+			_report_misspelling(trimmed, i + 1, diags)
 			if not _active(stack):
+				blanked[i + 1] = _indent_of(lines[i])
 				lines[i] = ""
 			continue
 		var line_no: int = i + 1
-		_apply(kind, trimmed, line_no, diags, defines, stack)
+		_apply(kind, trimmed, line_no, diags, defines, stack, blanked)
+		blanked[i + 1] = _indent_of(lines[i])
 		lines[i] = ""
 	for f in stack:
 		diags.error("@if on this line is never closed with a matching @endif", f.line, 1, COND_HINT)
@@ -82,6 +121,33 @@ static func _strip_trailing_comment(trimmed: String) -> String:
 	if at < 0:
 		return trimmed
 	return trimmed.substr(0, at).strip_edges()
+
+
+## Reports a line that reads like a directive and is not one. No annotation Godot or GATE
+## defines begins with `if`, `el` or `end`, so a first token that does and that
+## `_kind_of()` still refused is a typo rather than code.
+static func _report_misspelling(trimmed: String, line_no: int, diags: GateDiagnostics) -> void:
+	if not trimmed.begins_with("@"):
+		return
+	var n: int = 1
+	while n < trimmed.length():
+		var c: String = trimmed[n]
+		if c == " " or c == "\t" or c == "(":
+			break
+		n += 1
+	var word: String = trimmed.substr(0, n)
+	var low: String = word.substr(1).to_lower()
+	if not (low.begins_with("if") or low.begins_with("el") or low.begins_with("end")):
+		return
+	if DIRECTIVES.has(low) and word == "@" + low:
+		diags.error("'%s' must be followed by a space or end the line" % word,
+			line_no, 1, DIRECTIVE_HINT)
+	elif DIRECTIVES.has(low):
+		diags.error("'%s' is not a directive; GATE's are lower case, so write '@%s'"
+			% [word, low], line_no, 1, DIRECTIVE_HINT)
+	else:
+		diags.error("'%s' is not one of @if, @elif, @else or @endif" % word,
+			line_no, 1, DIRECTIVE_HINT)
 
 
 static func _kind_of(trimmed: String) -> String:
@@ -103,7 +169,7 @@ static func _active(stack: Array) -> bool:
 
 
 static func _apply(kind: String, trimmed: String, line_no: int, diags: GateDiagnostics,
-		defines: Dictionary, stack: Array) -> void:
+		defines: Dictionary, stack: Array, blanked: Dictionary) -> void:
 	if kind == "if":
 		var f: _Frame = _Frame.new()
 		f.line = line_no
@@ -147,7 +213,9 @@ static func _apply(kind: String, trimmed: String, line_no: int, diags: GateDiagn
 		if trimmed != "@endif":
 			diags.error("@endif takes no condition", line_no, 1, COND_HINT)
 			return
+		var fx: _Frame = stack[stack.size() - 1]
 		stack.remove_at(stack.size() - 1)
+		blanked[-fx.line] = line_no
 
 
 static func _eval(text: String, line_no: int, diags: GateDiagnostics, defines: Dictionary) -> bool:
@@ -158,9 +226,24 @@ static func _eval(text: String, line_no: int, diags: GateDiagnostics, defines: D
 	var cur: _Cursor = _Cursor.new()
 	cur.toks = _tokenize(trimmed, line_no, diags)
 	var v: bool = _parse_or(cur, line_no, diags, defines)
-	if cur.peek()["kind"] != "eof":
+	if cur.peek()["kind"] != "eof" and not cur.bombed:
 		diags.error("unexpected text in condition: '%s'" % String(cur.peek()["value"]), line_no, 1, COND_HINT)
 	return v
+
+
+## Room for one more level of recursion, counting it if there is. Over the cap it reports
+## once and drops the rest of the condition, so an over-deep condition is one error and
+## not one per level on the way back out.
+static func _descend(cur: _Cursor, line_no: int, diags: GateDiagnostics) -> bool:
+	if cur.depth < MAX_COND_DEPTH:
+		cur.depth += 1
+		return true
+	if not cur.bombed:
+		cur.bombed = true
+		diags.error("condition nests '!' and parentheses deeper than %d levels" % MAX_COND_DEPTH,
+			line_no, 1, COND_HINT)
+	cur.pos = cur.toks.size()
+	return false
 
 
 static func _parse_or(cur: _Cursor, line_no: int, diags: GateDiagnostics, defines: Dictionary) -> bool:
@@ -184,7 +267,11 @@ static func _parse_and(cur: _Cursor, line_no: int, diags: GateDiagnostics, defin
 static func _parse_unary(cur: _Cursor, line_no: int, diags: GateDiagnostics, defines: Dictionary) -> bool:
 	if cur.peek()["kind"] == "op" and cur.peek()["value"] == "!":
 		cur.advance()
-		return not _parse_unary(cur, line_no, diags, defines)
+		if not _descend(cur, line_no, diags):
+			return false
+		var nv: bool = _parse_unary(cur, line_no, diags, defines)
+		cur.depth -= 1
+		return not nv
 	return _parse_atom(cur, line_no, diags, defines)
 
 
@@ -192,10 +279,13 @@ static func _parse_atom(cur: _Cursor, line_no: int, diags: GateDiagnostics, defi
 	var t: Dictionary = cur.peek()
 	if t["kind"] == "op" and t["value"] == "(":
 		cur.advance()
+		if not _descend(cur, line_no, diags):
+			return false
 		var v: bool = _parse_or(cur, line_no, diags, defines)
+		cur.depth -= 1
 		if cur.peek()["kind"] == "op" and cur.peek()["value"] == ")":
 			cur.advance()
-		else:
+		elif not cur.bombed:
 			diags.error("missing ')' in condition", line_no, 1, COND_HINT)
 		return v
 	if t["kind"] == "ident":

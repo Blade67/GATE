@@ -17,12 +17,15 @@ func parse(tokens: Array, source: String, diags: GateDiagnostics) -> GateAST._Mo
 	_saw_nullable = false
 	_saw_alias = false
 	_saw_gate_type = false
+	_bodyless_func_line = -1
 	_alias_names = {}
 	_names_scanned = false
 	_generic_names = {}
 	_templates_scanned = false
 	_templates = {}
 	_seed_aliases()
+	_report_godot_reserved_names()
+	_report_generic_calls_without_type_arguments()
 
 	var mod: GateAST._Module = GateAST._Module.new()
 	_skip_newlines()
@@ -87,6 +90,62 @@ func _annotation_is_file_level() -> bool:
 	return true
 
 
+const GODOT_RESERVED_NAMES := {"namespace": true, "trait": true}
+
+
+func _report_godot_reserved_names() -> void:
+	for i in _toks.size():
+		var t: GateLexer._Token = _toks[i]
+		if t.type != GateLexer._T.KEYWORD or not GODOT_RESERVED_NAMES.has(t.value):
+			continue
+		var j: int = i + 1
+		while j < _toks.size() and _toks[j].type == GateLexer._T.COMMENT:
+			j += 1
+		if j < _toks.size() and _is_name_token(_toks[j]):
+			continue
+		diagnostics.error(
+			"'%s' is a reserved word in GDScript, so it cannot be a name" % t.value,
+			t.line, t.col,
+			("GATE writes the name through unchanged and Godot then refuses the file. "
+			+ "Other GATE keywords - `struct`, `interface`, `requires`, `implements` - "
+			+ "are not reserved by Godot and stay usable as names; these two are. "
+			+ "Rename it."))
+
+
+func _report_generic_calls_without_type_arguments() -> void:
+	var generic: Dictionary = {}
+	var plain: Dictionary = {}
+	for i in _toks.size() - 2:
+		var t: GateLexer._Token = _toks[i]
+		if not (t.type == GateLexer._T.KEYWORD and t.value == "func"):
+			continue
+		if _toks[i + 1].type != GateLexer._T.IDENT:
+			continue
+		if _toks[i + 2].is_op("<"):
+			generic[_toks[i + 1].value] = true
+		elif _toks[i + 2].is_op("("):
+			plain[_toks[i + 1].value] = true
+	if generic.is_empty():
+		return
+	for i in _toks.size() - 1:
+		var t2: GateLexer._Token = _toks[i]
+		if t2.type != GateLexer._T.IDENT or not generic.has(t2.value) or plain.has(t2.value):
+			continue
+		if not _toks[i + 1].is_op("("):
+			continue
+		if i > 0 and (_toks[i - 1].is_op(".") or _toks[i - 1].is_op("?.")
+				or (_toks[i - 1].type == GateLexer._T.KEYWORD and _toks[i - 1].value == "func")):
+			continue
+		diagnostics.error(
+			"'%s' is generic, so a call has to name its type arguments" % t2.value,
+			t2.line, t2.col,
+			("GATE does not infer them: write `%s<int>(...)` with the arguments the call "
+				% t2.value
+			+ "needs. Written bare, `%s` is a call to some other function of that name, "
+				% t2.value
+			+ "and there is none - the generated code would name a function nobody wrote."))
+
+
 func _parse_module_member(mod: GateAST._Module) -> GateAST._Stmt:
 	if _check(GateLexer._T.ANNOTATION) and _annotation_is_file_level():
 		var fa: GateAST._Annotation = _parse_one_annotation()
@@ -108,7 +167,7 @@ func _parse_module_member(mod: GateAST._Module) -> GateAST._Stmt:
 	if _check_kw("class_name"):
 		var cn_tok: GateLexer._Token = _advance()
 		mod.class_name_line = cn_tok.line
-		if _check(GateLexer._T.IDENT):
+		if _at_name():
 			mod.class_name_decl = _advance().value
 		if _check_op("<"):
 			_err("a file's own class_name cannot be generic",
@@ -143,6 +202,7 @@ func _parse_one_annotation() -> GateAST._Annotation:
 	var a: GateAST._Annotation = GateAST._Annotation.new()
 	a.name = t.value.substr(1)
 	a.at(t.line, t.col)
+	_check_annotation_name(a)
 	if _check_op("("):
 		_advance()
 		_skip_newlines()
@@ -170,6 +230,59 @@ func _parse_annotations() -> Array:
 	return out
 
 
+## GATE's own annotations. Godot does not know the names, so one that reaches the
+## output makes a file it refuses.
+const STANDALONE_ANNOTATIONS := ["warning_ignore_start", "warning_ignore_restore",
+	"tool", "icon", "static_unload"]
+
+
+func _reject_dangling_annotations(annotations: Array) -> bool:
+	var found: bool = false
+	for a in annotations:
+		var an: GateAST._Annotation = a as GateAST._Annotation
+		if STANDALONE_ANNOTATIONS.has(an.name):
+			continue
+		var hint: String = "remove it, or move it onto a `class` at file scope" \
+			if an.name == "global" \
+			else "an annotation describes the declaration below it: add one, or remove it"
+		diagnostics.error("'@%s' has nothing to apply to" % an.name, an.line, an.col, hint)
+		found = true
+	return found
+
+
+## An annotation describes the declaration below it, and a blanked line produces no
+## token, so when `@if` compiles that declaration out the annotation simply becomes
+## adjacent to the next one and describes that instead: an `@export` the source never
+## wrote, persisted into every scene holding the script, or an `@rpc` making an
+## unintended function remotely callable. An `@if` whose `@endif` both sit between the
+## annotation and the declaration it bound to is the proof: had that span contributed
+## any token, the declaration would be inside it rather than after it. A frame the
+## annotation itself sits inside is not one, which is what keeps a conditional
+## annotation (`@if W` / `@export` / `@endif` / `var x`) working.
+func _annotation_target_dropped(annotations: Array) -> bool:
+	if annotations.is_empty() or blanked_lines.is_empty():
+		return false
+	var last: GateAST._Annotation = annotations[annotations.size() - 1]
+	var decl_line: int = _cur().line
+	if decl_line <= last.line:
+		return false
+	var closed: bool = false
+	for k in blanked_lines:
+		var at: int = int(k)
+		if at < 0 and -at > last.line and int(blanked_lines[k]) < decl_line:
+			closed = true
+			break
+	if not closed:
+		return false
+	var first: GateAST._Annotation = annotations[0]
+	diagnostics.error("'@%s' describes a declaration that @if compiled out" % first.name,
+		first.line, first.col,
+		"an annotation describes the declaration below it, and that one was dropped by "
+		+ "@if, so this would silently describe the next declaration instead. Move the "
+		+ "annotation inside the @if block.")
+	return true
+
+
 ## `@global` is GATE's own; it is consumed here, not passed through to the output.
 func _take_global(cd: GateAST._ClassDecl) -> void:
 	for i in range(cd.annotations.size() - 1, -1, -1):
@@ -187,10 +300,15 @@ func _parse_member() -> GateAST._Stmt:
 	var annotations: Array = _parse_annotations()
 	# Annotations that close a block have nothing to attach to; keep them as they are.
 	if not annotations.is_empty() and (_check(GateLexer._T.DEDENT) or _at_end()):
+		if _reject_dangling_annotations(annotations):
+			return null
 		var lone: GateAST._AnnotatedStmt = GateAST._AnnotatedStmt.new()
 		lone.at(start_line, 0)
 		lone.annotations = annotations
 		return lone
+
+	if _annotation_target_dropped(annotations):
+		annotations = []
 
 	var visibility: String = ""
 	var is_static: bool = false
@@ -273,10 +391,7 @@ func _parse_member() -> GateAST._Stmt:
 			return vd
 		if _leftover >= 0 and _starts_a_second_statement(_leftover):
 			var lt: GateLexer._Token = _toks[_leftover]
-			diagnostics.error("expected the end of the statement, found '%s'" % lt.value,
-				lt.line, lt.col,
-				"GDScript takes one statement per line; separate two with `;` or a line break. "
-				+ "A missing operator or comma reads as a second statement here.")
+			_stmt_end_error(lt)
 			_leftover = -1
 			_skip_to_statement_end()
 			return null
@@ -310,6 +425,15 @@ func _parse_member() -> GateAST._Stmt:
 				"remove it, or move it onto a `class` at file scope")
 			_skip_to_statement_end()
 			return null
+	if _cur().type == GateLexer._T.KEYWORD and GateLexer.is_gate_only_keyword(_cur().value):
+		var kt: GateLexer._Token = _cur()
+		diagnostics.error("'%s' is one of GATE's own keywords and declares nothing here"
+			% kt.value, kt.line, kt.col,
+			"`implements`, `with` and `requires` belong in a class header after its name")
+		_skip_to_statement_end()
+		return null
+	if _refuse_unknown_member():
+		return null
 	_skip_to_statement_end()
 	var raw: GateAST._RawStmt = _raw_from(start_line, maxi(_cur().line, start_line))
 	return raw
@@ -417,7 +541,12 @@ func _parse_class_like() -> GateAST._ClassDecl:
 	while true:
 		if _match_kw("implements"):
 			while _check(GateLexer._T.IDENT):
-				cd.implements.append(_advance().value)
+				var iname: String = _advance().value
+				while _match_op("."):
+					if not _check(GateLexer._T.IDENT):
+						break
+					iname += "." + _advance().value
+				cd.implements.append(iname)
 				if not _match_op(","): break
 		elif _match_kw("with"):
 			while _check(GateLexer._T.IDENT):
@@ -430,8 +559,9 @@ func _parse_class_like() -> GateAST._ClassDecl:
 		else:
 			break
 
+	var header_errs: int = diagnostics.error_count()
 	_expect_op(":", "after the class header")
-	cd.members = _parse_class_body_after_colon()
+	cd.members = _parse_class_body_after_colon(diagnostics.error_count() == header_errs)
 	return cd
 
 
@@ -444,7 +574,10 @@ func _parse_class_like() -> GateAST._ClassDecl:
 ## enclosing multi-line scope, passing through any number of further one-line headers.
 ## An annotation survives the move; a bare leading `static` is dropped. The move goes
 ## through `_hoisted_decls`, which only a real block or the file level drains.
-func _parse_class_body_after_colon() -> Array:
+func _parse_class_body_after_colon(header_ok: bool = true) -> Array:
+	if not header_ok:
+		_skip_to_statement_end()
+		return _parse_block(true)
 	if _check(GateLexer._T.COMMENT):
 		_advance()
 	if _check(GateLexer._T.NEWLINE) or _at_end():
@@ -456,7 +589,7 @@ func _parse_class_body_after_colon() -> Array:
 		if not _depth_reported:
 			var bt: GateLexer._Token = _cur()
 			diagnostics.error(
-				"blocks nest more than %d levels deep" % MAX_BLOCK_DEPTH, bt.line, bt.col,
+				"blocks nest more than %d levels deep" % (MAX_BLOCK_DEPTH - 1), bt.line, bt.col,
 				"GATE's parser is written in GDScript and recurses once per level, so it "
 				+ "runs out of stack well before Godot's own parser does. Extract the "
 				+ "inner blocks into functions.")
@@ -467,7 +600,9 @@ func _parse_class_body_after_colon() -> Array:
 	var stmt_line: int = _cur().line
 	var stmt_col: int = _cur().col
 	_block_depth += 1
+	_oneline_class_body += 1
 	var m: GateAST._Stmt = _parse_member()
+	_oneline_class_body -= 1
 	_block_depth -= 1
 	if m is GateAST._RawStmt:
 		# `_parse_member`'s raw-text fallback grabs whole source lines by number, which here
@@ -498,6 +633,29 @@ func _parse_class_body_after_colon() -> Array:
 	_drain_extras(out)
 	return out
 
+
+
+## Whether every line a body could have occupied was blanked by `@if`, in which case the
+## body was written and compiled out rather than missing.
+
+## True where the body's own lines were already reported on - compiled out by `@if`, or
+## refused by the lexer for their indentation. Either way "no body" is not the real fault.
+func _body_absent_for_another_reason(decl_line: int, next_line: int, decl_col: int) -> bool:
+	if _body_compiled_out(decl_line, next_line, decl_col):
+		return true
+	var last: int = maxi(next_line, decl_line + 1)
+	for d in diagnostics.items:
+		if d.level == 0 and d.line > decl_line and d.line <= last:
+			return true
+	return false
+
+func _body_compiled_out(decl_line: int, next_line: int, decl_col: int) -> bool:
+	if blanked_lines.is_empty():
+		return false
+	for ln in range(decl_line + 1, maxi(next_line, decl_line + 1)):
+		if blanked_lines.has(ln) and int(blanked_lines[ln]) >= decl_col:
+			return true
+	return false
 
 func _parse_func() -> GateAST._FuncDecl:
 	var kw: GateLexer._Token = _advance()  # func | operator
@@ -542,6 +700,13 @@ func _parse_func() -> GateAST._FuncDecl:
 
 	if not _check_op(":"):
 		if _at_stmt_end():
+			if _indented_block_follows():
+				_err("expected ':' after the function signature",
+					("a body belongs to the ':': without one GATE reads `%s` as a bodyless "
+					+ "(abstract) declaration, and the lines indented below it belong to "
+					+ "nothing") % fd.name)
+			else:
+				_bodyless_func_line = kw.line
 			fd.body = []
 			return fd
 		_err("expected ':' after the function signature, found '%s'" % _cur().value,
@@ -562,6 +727,18 @@ func _parse_func() -> GateAST._FuncDecl:
 		else:
 			_i = save
 			_skip_newlines()
+			if _body_compiled_out(kw.line, _cur().line, kw.col):
+				if fd.return_type != null and fd.return_type.name != "void":
+					diagnostics.error("conditional compilation left '%s' with no body, but it "
+						% fd.name + "returns %s" % fd.return_type.describe(),
+						kw.line, kw.col,
+						"Godot refuses a function that can reach its end without returning. "
+						+ "Give it an `@else` arm that returns a value, or declare it `-> void`.")
+			elif not _body_absent_for_another_reason(kw.line, _cur().line, kw.col):
+				diagnostics.error("Expected indented block after function declaration.",
+					kw.line, kw.col,
+					"the ':' promises a body: indent one below it, or drop the ':' to "
+					+ "declare it bodyless")
 			fd.body = []
 	else:
 		fd.body = _parse_inline_body()
@@ -573,6 +750,7 @@ func _op_ident(sym: String) -> String:
 		"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod",
 		"==": "eq", "!=": "ne", "<": "lt", ">": "gt", "<=": "le", ">=": "ge",
 		"**": "pow", "&": "band", "|": "bor", "^": "bxor",
+		"<<": "shl", ">>": "shr",
 	}
 	return MAP.get(sym, "op")
 
@@ -814,7 +992,7 @@ func _parse_block(is_class_body: bool) -> Array:
 		if not _depth_reported:
 			var bt: GateLexer._Token = _cur()
 			diagnostics.error(
-				"blocks nest more than %d levels deep" % MAX_BLOCK_DEPTH, bt.line, bt.col,
+				"blocks nest more than %d levels deep" % (MAX_BLOCK_DEPTH - 1), bt.line, bt.col,
 				"GATE's parser is written in GDScript and recurses once per level, so it "
 				+ "runs out of stack well before Godot's own parser does. Extract the "
 				+ "inner blocks into functions.")
@@ -836,6 +1014,7 @@ func _parse_block_body(is_class_body: bool) -> Array:
 	_advance()  # INDENT
 	var seen_a_stmt: bool = false
 	while not _at_end() and not _check(GateLexer._T.DEDENT):
+		var at_entry: int = _i
 		_skip_newlines()
 		if _check(GateLexer._T.DEDENT) or _at_end():
 			break
@@ -867,6 +1046,8 @@ func _parse_block_body(is_class_body: bool) -> Array:
 			_expect_stmt_end(before2)
 		_skip_newlines()
 		seen_a_stmt = true
+		if _i == at_entry:
+			break
 	if _check(GateLexer._T.DEDENT):
 		_advance()
 	return out
@@ -898,15 +1079,16 @@ func _expect_stmt_end(errors_before: int) -> void:
 	if diagnostics.error_count() > errors_before:
 		_skip_to_statement_end()   # this statement already said what is wrong
 		return
+	if _inside_unclosed_bracket():
+		_skip_to_statement_end()
+		return
 	var j: int = _i - 1
 	while j >= 0 and _toks[j].type in [GateLexer._T.NEWLINE, GateLexer._T.INDENT,
 			GateLexer._T.DEDENT, GateLexer._T.COMMENT]:
 		j -= 1
 	if j < 0 or _toks[j].line < _cur().line:
 		return   # the statement ran to the end of its line; a block took the NEWLINE
-	_err("expected the end of the statement, found '%s'" % _cur().value,
-		"GDScript takes one statement per line; separate two with `;` or a line break. "
-		+ "A missing operator or comma reads as a second statement here.")
+	_stmt_end_error(_cur())
 	_skip_to_statement_end()
 
 
@@ -1014,13 +1196,19 @@ func _parse_statement() -> GateAST._Stmt:
 		var anns: Array = _parse_annotations()
 		_skip_newlines()
 		if not anns.is_empty() and (_check(GateLexer._T.DEDENT) or _at_end()):
+			if _reject_dangling_annotations(anns):
+				return null
 			var lone_stmt: GateAST._AnnotatedStmt = GateAST._AnnotatedStmt.new()
 			lone_stmt.at(start_line, 0)
 			lone_stmt.annotations = anns
 			return lone_stmt
+		if _reject_statement_annotations(anns):
+			return null
 		if _starts_declaration():
 			_i = probe
 			return _parse_member()
+		if _annotation_target_dropped(anns):
+			anns = []
 		var inner: GateAST._Stmt = _parse_statement()
 		if inner == null:
 			return null
@@ -1099,10 +1287,11 @@ func _parse_if() -> GateAST._IfStmt:
 		if _cur().line != kw.line and _cur().col != anchor_col:
 			break
 		if _check_kw("elif"):
+			var elif_line: int = _cur().line
 			_advance()
 			var c: GateAST._Expr = _parse_expr()
 			_expect_op(":", "after the condition")
-			st.elifs.append([c, _parse_body_after_colon(kw)])
+			st.elifs.append([c, _parse_body_after_colon(kw), elif_line])
 		elif _check_kw("else"):
 			st.else_line = _cur().line
 			_advance()
@@ -1538,7 +1727,7 @@ func _parse_expression_statement(start_line: int) -> GateAST._Stmt:
 				targets.append(_parse_expr())
 			if _match_op("="):
 				var st: GateAST._MultiAssign = GateAST._MultiAssign.new()
-				st.at(first.line, first.col)
+				st.at(start_line, first.col)
 				st.targets = targets
 				st.values.append(_parse_expr())
 				while _match_op(","):
@@ -1553,13 +1742,178 @@ func _parse_expression_statement(start_line: int) -> GateAST._Stmt:
 	if _check(GateLexer._T.OP) and _cur().value in ASSIGN_OPS:
 		var op: String = _advance().value
 		var a: GateAST._AssignStmt = GateAST._AssignStmt.new()
-		a.at(first.line, first.col)
+		a.at(start_line, first.col)
 		a.target = first
 		a.op = op
 		a.value = _parse_expr()
 		return a
 
 	var es: GateAST._ExprStmt = GateAST._ExprStmt.new()
-	es.at(first.line, first.col)
+	es.at(start_line, first.col)
 	es.expr = first
 	return es
+
+
+var _bodyless_func_line: int = -1
+var _oneline_class_body: int = 0
+
+const GODOT_ANNOTATIONS := ["tool", "icon", "static_unload", "abstract", "onready",
+	"export", "export_enum", "export_file", "export_dir", "export_global_file",
+	"export_global_dir", "export_multiline", "export_placeholder", "export_range",
+	"export_exp_easing", "export_color_no_alpha", "export_node_path", "export_flags",
+	"export_flags_2d_render", "export_flags_2d_physics", "export_flags_2d_navigation",
+	"export_flags_3d_render", "export_flags_3d_physics", "export_flags_3d_navigation",
+	"export_flags_avoidance", "export_storage", "export_custom", "export_tool_button",
+	"export_group", "export_subgroup", "export_category", "warning_ignore",
+	"warning_ignore_start", "warning_ignore_restore", "rpc", "if", "elif", "else", "endif"]
+
+const GATE_ANNOTATIONS := ["global", "soa", "packed", "observable", "required", "export_if"]
+
+
+func _check_annotation_name(a: GateAST._Annotation) -> void:
+	if GODOT_ANNOTATIONS.has(a.name) or GATE_ANNOTATIONS.has(a.name):
+		return
+	var near: String = _near_miss(a.name, GODOT_ANNOTATIONS + GATE_ANNOTATIONS)
+	if near == "":
+		diagnostics.warn("GATE does not know the annotation '@%s'" % a.name, a.line, a.col,
+			"it is copied into the output as written, and Godot refuses a file with an "
+			+ "annotation it does not know either")
+		return
+	diagnostics.error("no annotation is called '@%s'" % a.name, a.line, a.col,
+		"did you mean `@%s`? Godot refuses a file with an annotation it does not know"
+		% near)
+
+
+const STATEMENT_ANNOTATIONS := ["warning_ignore", "warning_ignore_start",
+	"warning_ignore_restore"]
+
+
+func _reject_statement_annotations(annotations: Array) -> bool:
+	if _block_depth <= 0:
+		return false
+	var found: bool = false
+	for a in annotations:
+		var an: GateAST._Annotation = a as GateAST._Annotation
+		if STATEMENT_ANNOTATIONS.has(an.name) or GATE_ANNOTATIONS.has(an.name):
+			continue
+		diagnostics.error("'@%s' cannot be applied to a local declaration" % an.name,
+			an.line, an.col,
+			"Godot allows an annotation on a class member, not on a local: move the "
+			+ "declaration out to the class body, or drop the annotation")
+		found = true
+	return found
+
+
+const STATEMENT_ONLY_KEYWORDS := ["return", "if", "elif", "else", "while", "for", "break",
+	"continue", "await", "self", "super", "breakpoint"]
+
+const DECLARATION_WORDS := ["var", "const", "func", "signal", "enum", "class", "static",
+	"extends", "class_name", "struct", "interface", "trait", "namespace", "type", "pub",
+	"priv", "abstract", "virtual", "override", "final", "operator"]
+
+
+func _refuse_unknown_member() -> bool:
+	if _oneline_class_body > 0:
+		return false
+	var head: GateLexer._Token = _cur()
+	if head.type == GateLexer._T.IDENT:
+		if _godot3_passthrough():
+			return false
+		var near: String = _near_miss(head.value, DECLARATION_WORDS)
+		var hint: String = "did you mean `%s`?" % near
+		if near == "":
+			hint = ("a class body holds declarations: `var`, `const`, `func`, `signal`, "
+				+ "`enum`, `class`, or a type-first one like `int x = 1`")
+		if _line_has_op(":="):
+			hint = ("a type-first declaration takes `=`: write `%s x = ...`. `:=` is "
+				+ "GDScript's inferred form and only follows `var`") % head.value
+		elif _peek(1).type == GateLexer._T.NUMBER:
+			hint = "a name cannot start with a digit"
+		diagnostics.error("'%s' starts no declaration" % head.value, head.line, head.col, hint)
+		_skip_to_statement_end()
+		return true
+	if head.type == GateLexer._T.KEYWORD and STATEMENT_ONLY_KEYWORDS.has(head.value):
+		var hint2: String = "a class body holds declarations: move this into a function"
+		if _bodyless_func_line > 0 and head.line > _bodyless_func_line:
+			hint2 = ("the function declared on line %d has no ':', so it has no body "
+				+ "and this line is not inside it: add the ':' and indent the body") 				% _bodyless_func_line
+		diagnostics.error("'%s' is a statement, not a declaration" % head.value,
+			head.line, head.col, hint2)
+		_skip_to_statement_end()
+		return true
+	return false
+
+
+const GODOT3_WORDS := ["tool", "export", "onready", "setget", "remote", "master",
+	"puppet", "sync", "remotesync", "mastersync", "puppetsync", "slave"]
+
+
+func _godot3_passthrough() -> bool:
+	if GODOT3_WORDS.has(_cur().value):
+		return true
+	if _peek(1).is_kw("func") or _peek(1).is_kw("var"):
+		return true
+	var j: int = _i
+	while j < _toks.size() and _toks[j].line == _cur().line:
+		if _toks[j].type == GateLexer._T.IDENT and _toks[j].value == "setget":
+			return true
+		j += 1
+	return false
+
+
+func _indented_block_follows() -> bool:
+	var j: int = _i
+	while j < _toks.size() and _toks[j].type in [GateLexer._T.NEWLINE, GateLexer._T.COMMENT]:
+		j += 1
+	return j < _toks.size() and _toks[j].type == GateLexer._T.INDENT
+
+
+const OPENER_OF := {")": "(", "]": "[", "}": "{"}
+
+
+func _stmt_end_error(t: GateLexer._Token) -> void:
+	if t.type == GateLexer._T.OP and OPENER_OF.has(t.value):
+		diagnostics.error("a closing '%s' with no opening counterpart" % t.value,
+			t.line, t.col,
+			"remove it, or add the matching '%s' earlier in the line" % OPENER_OF[t.value])
+		return
+	diagnostics.error("expected the end of the statement, found %s" % GateLexer.describe(t),
+		t.line, t.col,
+		"GDScript takes one statement per line; separate two with `;` or a line break. "
+		+ "A missing operator or comma reads as a second statement here.")
+
+
+func _near_miss(word: String, candidates: Array) -> String:
+	var best: String = ""
+	var best_d: int = 3
+	for c in candidates:
+		var cand: String = String(c)
+		if absi(cand.length() - word.length()) >= best_d:
+			continue
+		var d: int = _edit_distance(word, cand)
+		if d < best_d:
+			best_d = d
+			best = cand
+	return best
+
+
+func _edit_distance(a: String, b: String) -> int:
+	var prev: Array[int] = []
+	for j in range(b.length() + 1):
+		prev.append(j)
+	for i in range(1, a.length() + 1):
+		var cur: Array[int] = [i]
+		for j in range(1, b.length() + 1):
+			var cost: int = 0 if a.unicode_at(i - 1) == b.unicode_at(j - 1) else 1
+			cur.append(mini(mini(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost))
+		prev = cur
+	return prev[b.length()]
+
+
+func _line_has_op(v: String) -> bool:
+	var j: int = _i
+	while j < _toks.size() and _toks[j].line == _cur().line:
+		if _toks[j].type == GateLexer._T.OP and _toks[j].value == v:
+			return true
+		j += 1
+	return false

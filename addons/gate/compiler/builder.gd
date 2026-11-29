@@ -166,9 +166,14 @@ var _editor_unit: String = "?"
 
 
 static func _editor_indent() -> String:
+	if not Engine.is_editor_hint():
+		return ""
 	if not Engine.has_singleton("EditorInterface"):
 		return ""
-	var es: Object = Engine.get_singleton("EditorInterface").call("get_editor_settings")
+	var ei: Object = Engine.get_singleton("EditorInterface")
+	if ei == null:
+		return ""
+	var es: Object = ei.call("get_editor_settings")
 	if es == null or not es.call("has_setting", "text_editor/behavior/indent/type"):
 		return ""
 	if int(es.call("get_setting", "text_editor/behavior/indent/type")) == 0:
@@ -217,6 +222,7 @@ func build(root: String = "res://") -> Dictionary:
 
 	var sources: Dictionary = {}
 	var ambiguous: Dictionary = {}
+	var ambiguous_users: Dictionary = {}
 	for dname in registry.declared_in:
 		var where: Array = registry.declared_in[dname]
 		if where.size() < 2:
@@ -283,6 +289,9 @@ func build(root: String = "res://") -> Dictionary:
 				real_users.append(up)
 		if real_users.is_empty():
 			continue
+		for ru in real_users:
+			if not ambiguous_users.has(String(ru)):
+				ambiguous_users[String(ru)] = String(dname3)
 		var sorted: Array = where3.duplicate()
 		sorted.sort()
 		errors.append(("[GATE] '%s' is declared at the top level of more than one file: "
@@ -439,6 +448,7 @@ func build(root: String = "res://") -> Dictionary:
 				unchanged -= 1
 		failed += 1
 		var why: String = _users_error(heard, info["source"], _read_text(info["gate"]), info.get("map", []))
+		var gone: String = _preload_gone(info["source"], out_path)
 		var kept: String = ("the previous %s has been put back, and the output that does not "
 			+ "load is saved as %s") % [out_path, out_path + ".rejected"] if back["existed"] \
 			else ("%s is left as GATE wrote it, so nothing of yours is lost" % out_path)
@@ -449,6 +459,17 @@ func build(root: String = "res://") -> Dictionary:
 		elif why != "":
 			told = "[GATE] %s:%s. Godot will not load the script, so %s." \
 				% [info["gate"], why.trim_suffix("."), kept]
+		elif gone != "":
+			told = ("[GATE] %s: not updated, because it loads %s, which Godot still has in "
+				+ "memory but which is no longer on disk, so Godot will not load the output; "
+				+ "%s. Restart Godot, which clears what it holds in memory, and build again.") \
+				% [info["gate"], gone, kept]
+		elif ambiguous_users.has(info["gate"]):
+			told = ("[GATE] %s: not updated, because it names '%s', which more than one file "
+				+ "declares at its top level, so GATE cannot tell which one it means and "
+				+ "resolved it to one of them; %s. Godot's own parse error is printed above. "
+				+ "Rename one of the declarations, or move one inside a class or a namespace.") \
+				% [info["gate"], ambiguous_users[info["gate"]], kept]
 		else:
 			told = ("[GATE] %s: GATE compiled this without errors, but Godot will not load the "
 				+ "GDScript it produced, so %s. Godot's own parse error is printed above. This "
@@ -1900,6 +1921,8 @@ func _preloads(path: String) -> Array:
 
 
 func _check_registered(out_path: String, source: String) -> int:
+	if _preload_gone(source, out_path) != "":
+		return FAILED
 	var printing: bool = Engine.print_error_messages
 	Engine.print_error_messages = false
 	var s: GDScript = load(out_path) as GDScript
@@ -1942,9 +1965,14 @@ func _refresh_handwritten(from: String) -> void:
 
 
 static func _open_in_editor(path: String) -> bool:
+	if not Engine.is_editor_hint():
+		return false
 	if not Engine.has_singleton("EditorInterface"):
 		return false
-	var se: Object = Engine.get_singleton("EditorInterface").call("get_script_editor")
+	var ei: Object = Engine.get_singleton("EditorInterface")
+	if ei == null:
+		return false
+	var se: Object = ei.call("get_script_editor")
 	if se == null:
 		return false
 	for s in se.call("get_open_scripts"):
@@ -1955,6 +1983,8 @@ static func _open_in_editor(path: String) -> bool:
 
 static func _resync(out_path: String, text: String) -> void:
 	if not ResourceLoader.has_cached(out_path):
+		return
+	if _preload_gone(text, out_path) != "":
 		return
 	var s: GDScript = ResourceLoader.get_cached_ref(out_path) as GDScript
 	if s == null or s.source_code == text:
@@ -2014,7 +2044,7 @@ var _deferred: Dictionary = {}
 var _names: Dictionary = {}       ## a global name -> the script it resolves to
 var _refs_memo: Dictionary = {}
 var _word_re: RegEx = RegEx.create_from_string("[A-Za-z_][A-Za-z_0-9]*")
-var _path_re: RegEx = RegEx.create_from_string(
+static var _path_re: RegEx = RegEx.create_from_string(
 	"[\"']([^\"'\\n]+\\.(?:gd|tscn|scn|tres|res))[\"']")
 
 
@@ -2133,6 +2163,23 @@ static func _resolve_ref(ref: String, from: String) -> String:
 	return _resolve_dep(ref, from)
 
 
+static func _preload_gone(source: String, from: String) -> String:
+	for m in _path_re.search_all(source):
+		var p: String = _resolve_ref(m.get_string(1), from)
+		if p != "" and ResourceLoader.has_cached(p) and not FileAccess.file_exists(p):
+			return p
+	return ""
+
+
+static func _line_with(source: String, needle: String) -> int:
+	var lines: PackedStringArray = source.split("
+")
+	for i in lines.size():
+		if lines[i].find(needle) >= 0:
+			return i + 1
+	return 0
+
+
 func _probe(source: String, out_path: String) -> bool:
 	probed += 1
 	var probe: GDScript = GDScript.new()
@@ -2141,6 +2188,9 @@ func _probe(source: String, out_path: String) -> bool:
 		# "res://", and "res:///x.gd" is a path Godot cannot resolve a script by.
 		probe.resource_path = _free_probe_path(out_path.get_base_dir())
 	probe.source_code = _renamed(source)["source"]
+	if _preload_gone(probe.source_code, out_path) != "":
+		probe.resource_path = ""
+		return false
 	var printing: bool = Engine.print_error_messages
 	Engine.print_error_messages = false
 	var ok: bool = probe.reload() == OK
@@ -2169,6 +2219,10 @@ static func _probe_name() -> String:
 
 
 func _say_why(source: String, rejected: String) -> Array:
+	var gone: String = _preload_gone(source, rejected)
+	if gone != "":
+		return [{"line": _line_with(source, gone),
+			"code": "Parse Error: Preload file \"%s\" does not exist." % gone}]
 	var s: GDScript = _rejects.get(rejected)
 	if s == null:
 		s = GDScript.new()

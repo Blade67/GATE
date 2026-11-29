@@ -188,8 +188,12 @@ not.
 ### Structs
 
 `struct` has value semantics, `class` has reference semantics. A struct of two to four
-same-typed `int` or `float` fields becomes a `Vector2/3/4` and costs nothing; anything else
-becomes a class and GATE inserts the copies that keep it a value.
+same-typed `int` or `float` fields becomes a `Vector2/3/4` and copies with no allocation,
+at the price of the Vector's 32-bit components: a `float` field saturates, so `1e300` reads
+back as `inf`, and an `int` field wraps, so `3000000000` reads back as `-1294967296`. GATE
+warns once per file; write `f64` or `i64` to keep the full width. Anything else - more
+fields, mixed types, a method, a constant or a static member - becomes a class and GATE
+inserts the copies that keep it a value.
 
 ##### Example
 ```gdscript
@@ -397,10 +401,20 @@ a, b = b, a                             # swap
 for i, item in enumerate(items):        # index and value
 for k, v in scores:                     # dictionary key and value
 nums.map((x: int) => x + 1)             # arrow lambda
+if 0 < hp < 100:                        # chained comparison
 ```
 
 An arrow lambda is a one-expression `func` lambda with the noise removed: the parentheses
 are always required, and the parameters follow the same rules a `func` lambda's do.
+
+`<`, `<=`, `>` and `>=` chain, and the shared operand is read once, so `0 < roll() < 10`
+rolls once. The chain is only taken where GDScript could not have meant it - `(0 < hp) <
+100` compares a bool with an int, which Godot refuses - so a comparison of bools keeps
+GDScript's own reading, as does a type whose overloaded operator returns something that
+reading can use. Where it cannot - an `operator <` returning `bool`, so the chain would
+compare a bool with the type - GATE refuses it with an error naming the chain instead of
+emitting output Godot rejects. `==` and `!=` never chain, because `(a == b) == c` is
+legal GDScript whatever the types.
 
 Two spellings are behind a project setting, both off by default, because each is a second
 way to write something GATE already has:
@@ -680,12 +694,14 @@ iterate, so it pays off only if you make more than about 1.3 passes per rebuild.
   carried into the output, `##` docs included, and that covers one written inside an array
   literal, a dictionary literal, an `enum` body or a call's argument list - such a
   construct takes its one-per-line form so each comment has a line of its own, and one
-  carrying no comment is emitted exactly as before. Two cases have nowhere to go: a
+  carrying no comment is emitted exactly as before. Three cases have nowhere to go: a
   comment inside a lambda passed as an argument belongs to statements in that body rather
-  than to the argument list, and one inside grouping parentheses has nothing to attach to,
-  because GATE drops the parentheses and re-emits the expression. Measured over 3,495 real
-  files, 626 of the 764 comments written inside brackets are carried and these 138 are
-  not. A comment written on the end of a line of code is also dropped in the one case
+  than to the argument list, one inside grouping parentheses has nothing to attach to,
+  because GATE drops the parentheses and re-emits the expression, and one written on a
+  line continuation - between a `\` and the rest of the statement - is mid-expression for
+  the same reason. Measured over 3,495 real files, 626 of the 764 comments written inside
+  brackets are carried and these 138 are not; the continuation case appears in 6 files of
+  the 3,291 swept. A comment written on the end of a line of code is also dropped in the one case
   where that line became more than one line of output, or none: `@rpc func f()` written
   on a single line comes out on two, and there is then no single right place for it.
 - **Godot's debugger panels name the generated `.gd`.** The game runs the `.gd`, so the
@@ -730,10 +746,15 @@ iterate, so it pays off only if you make more than about 1.3 passes per rebuild.
   nests deeper is refused with one error naming where the expression starts. This is a place
   where valid GDScript is refused: Godot's own parser takes it. Deep member chains also cost
   time quadratic in their depth, which only shows well past a depth real code reaches.
-- **Parentheses nest at most 48 levels.** A separate cap, in the parser, which is recursive
+- **Parentheses nest at most 47 levels.** A separate cap, in the parser, which is recursive
   descent written in GDScript. Reaching it is itself expensive, about twenty calls a level,
-  so `not (not (...))` past 46 levels exhausts the stack before the cap can report it, and
+  so `not (not (...))` past 45 levels exhausts the stack before the cap can report it, and
   what GATE writes for such a file does not recompile to itself.
+- **Blocks nest at most 47 levels.** A third cap, in the same recursive-descent parser,
+  counting `if`, `for` and `while` alike. A file that nests deeper is refused with one error
+  naming the block that passes the cap; extract the inner blocks into functions. This is
+  another place where valid GDScript is refused: Godot's own parser takes 48 nested blocks,
+  and 100.
 - **A file that references a `class_name` declared by another file in the same build** is
   written with a warning and validated once that class is registered, usually by the next
   build. Godot resolves global class names from the editor's class list, which only updates

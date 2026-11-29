@@ -13,7 +13,12 @@ Ordered by how self-contained the work is, not by how much I want it.
   measured over 3,495 real files, 626 of the 764 written inside brackets. Of what is
   left, a comment inside a lambda body passed as an argument belongs to statements rather
   than to an argument list, and one inside grouping parentheses has nothing to attach to,
-  since GATE drops the parentheses and re-emits the expression.
+  since GATE drops the parentheses and re-emits the expression. A comment on a line
+  continuation, between a `\` and the rest of the statement, is the same case: it sits
+  mid-expression, so there is no statement boundary to put it back at. 6 files of the
+  3,291 swept write one. What is *not* in this group, and was fixed rather than accepted,
+  is a comment above an `elif` whose condition merely spans several lines - that one has a
+  statement boundary and now keeps it.
 - **Per-member dependency tracking.** A file is rebuilt today when anything it reads
   changes, and a declaration counts as read by every file that reaches it. Adding a
   method to a file most of the project goes through costs about 35 s on a 211-file

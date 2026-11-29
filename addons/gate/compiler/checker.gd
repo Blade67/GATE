@@ -1172,10 +1172,20 @@ static func generic_instances(mod: GateAST._Module, registry) -> Array:
 		work.append([gu, gu])
 	var out: Array = []
 	var seen: Dictionary = {}
+	# A generic type goes on the work list once. Children are pushed before the `seen`
+	# check below, so every path that reaches a deep nested type re-expanded all of its
+	# sub-chains: exponential, and with a self-instantiating generic the types never stop
+	# growing, so the loop never finished. 100% CPU, ~0.65 MB/s, no termination.
+	var pushed: Dictionary = {}
 	while not work.is_empty() and out.size() < GENERIC_RECHECK_LIMIT:
 		var w: Array = work.pop_front()
 		var t: GateAST._TypeRef = w[0]
 		for ch in _type_children(t):
+			var ck: String = GateParser.mangle_generic(ch) if not ch.generic_args.is_empty() else ""
+			if ck != "":
+				if pushed.has(ck):
+					continue
+				pushed[ck] = true
 			work.append([ch, w[1]])
 		if t.generic_args.is_empty() or not templates.has(t.name):
 			continue
@@ -1861,12 +1871,15 @@ func _check_priv_name(m, taken: Dictionary) -> void:
 
 func _check_lowered_names(cd: GateAST._ClassDecl) -> void:
 	var declared: Dictionary = declared_members(cd.members)
-	if declared.has("__gate_impl") and (not cd.interface_names.is_empty()
-			or not cd.implements.is_empty()):
-		diagnostics.error(
-			"'%s' declares '__gate_impl', which is the list of interfaces GATE writes" % cd.name,
-			cd.line, cd.col,
-			"a class that implements an interface carries `const __gate_impl`. Rename this one.")
+	for iname in cd.interface_names:
+		var marker: String = "__gate_impl_%s" % iname
+		if declared.has(marker):
+			diagnostics.error(
+				"'%s' declares '%s', which is the marker GATE writes for '%s'"
+					% [cd.name, marker, iname],
+				cd.line, cd.col,
+				"a class that implements an interface carries one empty `%s()` per "
+					% marker + "interface. Rename this one.")
 
 
 func _check_file_helpers(mod: GateAST._Module) -> void:
@@ -1997,6 +2010,9 @@ func _process(node: GateAST._Stmt) -> void:
 		return
 	var cd: GateAST._ClassDecl = node
 
+	if cd.form in ["class", "struct", "namespace"]:
+		_apply_traits(cd)
+
 	match cd.form:
 		"struct":
 			_check_struct(cd)
@@ -2010,7 +2026,6 @@ func _process(node: GateAST._Stmt) -> void:
 			pass
 
 	if cd.form in ["class", "struct", "namespace"]:
-		_apply_traits(cd)
 		_flatten_interfaces(cd)
 		_verify_conformance(cd)
 		_verify_overrides(cd)
@@ -2038,10 +2053,12 @@ func _apply_traits(cd: GateAST._ClassDecl) -> void:
 		var tr: GateAST._ClassDecl = traits[tname]
 
 		for req in tr.requires:
-			if not seen.has(req):
+			if not _requires_met(String(req), cd, seen):
 				diagnostics.error(
 					"'%s' requires a member '%s', which '%s' does not provide" % [tname, req, cd.name],
-					cd.line, cd.col)
+					cd.line, cd.col,
+					"declare '%s' in '%s', inherit it from a base, or take it from another trait"
+						% [req, cd.name])
 
 		for tm in tr.members:
 			var n2: String = _member_key(tm)
@@ -2066,8 +2083,28 @@ func _apply_traits(cd: GateAST._ClassDecl) -> void:
 
 	if not injected.is_empty():
 		var rest: Array = cd.members.duplicate()
-		cd.members = injected
-		cd.members.append_array(rest)
+		if cd.form == "struct":
+			cd.members = rest
+			cd.members.append_array(injected)
+		else:
+			cd.members = injected
+			cd.members.append_array(rest)
+
+
+func _requires_met(req: String, cd: GateAST._ClassDecl, seen: Dictionary) -> bool:
+	if seen.has(req):
+		return true
+	for k in seen:
+		if String(k).begins_with(req + "/"):
+			return true
+	for tname in cd.traits:
+		if not traits.has(tname):
+			continue
+		for tm in (traits[tname] as GateAST._ClassDecl).members:
+			if _member_name(tm) == req:
+				return true
+	var found: Dictionary = _conformance_members(cd)
+	return (found["names"] as Dictionary).has(req)
 
 
 func _member_key(m) -> String:
@@ -2085,7 +2122,24 @@ func _member_name(m) -> String:
 
 
 func _check_interface_decl(cd: GateAST._ClassDecl) -> void:
+	if not cd.traits.is_empty():
+		diagnostics.error("interface '%s' cannot use a trait" % cd.name, cd.line, cd.col,
+			("an interface emits nothing, so there is nowhere for `with %s` to inline "
+			+ "anything. Put the `with` on each class that implements '%s'.")
+				% [cd.traits[0], cd.name])
+	if cd.extends_type != null:
+		var bn: String = String(cd.extends_type.name)
+		if not interfaces.has(bn.substr(bn.rfind(".") + 1)):
+			diagnostics.error("interface '%s' extends '%s', which is not an interface"
+				% [cd.name, cd.extends_type.name], cd.extends_type.line, cd.extends_type.col,
+				"an interface may only extend another interface")
 	for m in cd.members:
+		if m is GateAST._VarDecl and (m as GateAST._VarDecl).is_const:
+			var cvd: GateAST._VarDecl = m
+			diagnostics.error("interface '%s' cannot declare a constant" % cd.name,
+				cvd.line, cvd.col,
+				("an interface is erased at compile time, so there is nothing for '%s' to be "
+				+ "inherited from. Move it to a class or a namespace.") % cvd.name)
 		if m is GateAST._FuncDecl:
 			var fd: GateAST._FuncDecl = m
 			if not fd.body.is_empty():
@@ -2093,26 +2147,59 @@ func _check_interface_decl(cd: GateAST._ClassDecl) -> void:
 					fd.line, fd.col, "interfaces declare signatures only")
 
 
+
+## `implements Outer.AInterface`. Interfaces are held under their own name whatever
+## declares them, so the qualifier is checked and then dropped. "" where it does not hold.
+func _resolve_qualified_interface(name: String, cd: GateAST._ClassDecl) -> String:
+	var cut: int = name.rfind(".")
+	var last: String = name.substr(cut + 1)
+	var owner: String = name.substr(0, cut)
+	var short: String = owner.substr(owner.rfind(".") + 1)
+	var odecl = classes.get(short, null)
+	if not (odecl is GateAST._ClassDecl):
+		diagnostics.error("unknown class '%s' in '%s'" % [short, name], cd.line, cd.col,
+			"name a class that declares `interface %s:`, or write '%s' on its own"
+				% [last, last])
+		return ""
+	for m in (odecl as GateAST._ClassDecl).members:
+		if (m is GateAST._ClassDecl and (m as GateAST._ClassDecl).form == "interface"
+				and (m as GateAST._ClassDecl).name == last):
+			return last
+	diagnostics.error("'%s' declares no interface '%s'" % [short, last], cd.line, cd.col,
+		"declare it inside '%s' with `interface %s:`" % [short, last])
+	return ""
+
+
 func _flatten_interfaces(cd: GateAST._ClassDecl) -> void:
+	for qi in cd.implements.size():
+		var raw: String = String(cd.implements[qi])
+		if raw.contains("."):
+			cd.implements[qi] = _resolve_qualified_interface(raw, cd)
 	var names: Array = []
 	var queue: Array = cd.implements.duplicate()
 	while not queue.is_empty():
 		var n: String = queue.pop_front()
-		if names.has(n):
+		if n == "" or names.has(n):
 			continue
 		names.append(n)
 		if interfaces.has(n):
 			var idecl: GateAST._ClassDecl = interfaces[n]
 			for parent in idecl.implements:
 				queue.append(parent)
+			if idecl.extends_type != null:
+				var bn: String = String(idecl.extends_type.name)
+				var blast: String = bn.substr(bn.rfind(".") + 1)
+				if interfaces.has(blast):
+					queue.append(blast)
 		else:
 			diagnostics.error("unknown interface '%s'" % n, cd.line, cd.col,
 				"declare it with `interface %s:` or remove it from the implements list" % n)
 	cd.interface_names = names
 
 
+
 func _verify_conformance(cd: GateAST._ClassDecl) -> void:
-	if cd.interface_names.is_empty():
+	if cd.interface_names.is_empty() or cd.is_abstract:
 		return
 	var found: Dictionary = _conformance_members(cd)
 	if not bool(found["known"]):
@@ -2126,48 +2213,179 @@ func _verify_conformance(cd: GateAST._ClassDecl) -> void:
 		var idecl: GateAST._ClassDecl = interfaces[iname]
 		for im in idecl.members:
 			if im is GateAST._VarDecl:
-				var ivd: GateAST._VarDecl = im
-				if engine != "" and _engine_property_names(engine).has(ivd.name):
-					continue
-				if not provided.has(ivd.name):
-					var tn: String = ivd.type.describe() if ivd.type != null else "Variant"
-					var acc: String = ""
-					if not ivd.accessor_requirement.is_empty():
-						acc = " { %s }" % ", ".join(PackedStringArray(ivd.accessor_requirement))
-					diagnostics.error(
-						"'%s' does not provide '%s.%s'" % [cd.name, iname, ivd.name],
-						cd.line, cd.col,
-						"add: %s %s%s" % [tn, ivd.name, acc])
-				continue
-			if im is GateAST._FuncDecl:
-				var ifd: GateAST._FuncDecl = im
-				if engine != "" and ClassDB.class_has_method(engine, ifd.name):
-					continue
-				if not provided.has(ifd.name):
-					diagnostics.error(
-						"'%s' does not implement '%s.%s'" % [cd.name, iname, ifd.name],
-						cd.line, cd.col,
-						"add: func %s(%s) -> %s" % [
-							ifd.name, _params_sig(ifd.params),
-							GateTypes.resolve(ifd.return_type) if ifd.return_type else "void"])
-					continue
-				var group: Array = provided[ifd.name]
-				var first: GateAST._FuncDecl = null
-				var fits: bool = false
-				for got in group:
-					if not (got is GateAST._FuncDecl):
-						fits = true   # a variable or a signal of that name: not ours to judge
-						break
-					var gfd: GateAST._FuncDecl = got
-					if first == null:
-						first = gfd
-					if gfd.params.size() == ifd.params.size():
-						fits = true
-				if not fits and first != null:
-					diagnostics.error(
-						"'%s.%s' takes %d parameter(s) but '%s' declares %d" % [
-							cd.name, first.name, first.params.size(), iname, ifd.params.size()],
-						first.line, first.col)
+				_verify_iface_property(cd, iname, im, provided, engine)
+			elif im is GateAST._FuncDecl:
+				_verify_iface_method(cd, iname, im, provided, engine)
+
+
+func _verify_iface_property(cd: GateAST._ClassDecl, iname: String, ivd: GateAST._VarDecl,
+		provided: Dictionary, engine: String) -> void:
+	if ivd.is_const:
+		return
+	if engine != "" and _engine_property_names(engine).has(ivd.name):
+		return
+	var want: String = ivd.type.describe() if ivd.type != null else "Variant"
+	var acc: String = ""
+	if not ivd.accessor_requirement.is_empty():
+		acc = " { %s }" % ", ".join(PackedStringArray(ivd.accessor_requirement))
+	if not provided.has(ivd.name):
+		diagnostics.error(
+			"'%s' does not provide '%s.%s'" % [cd.name, iname, ivd.name],
+			cd.line, cd.col,
+			"add: %s %s%s" % [want, ivd.name, acc])
+		return
+	var group: Array = provided[ivd.name]
+	if group.is_empty():
+		return
+	var field: GateAST._VarDecl = null
+	for got in group:
+		if got is GateAST._VarDecl:
+			field = got
+			break
+	if field == null:
+		var other: GateAST._Stmt = group[0]
+		diagnostics.error(
+			"'%s.%s' is %s, but '%s' declares it as a property"
+				% [cd.name, ivd.name, _conf_kind(other), iname],
+			other.line, other.col,
+			"an interface property is read as a field: write `%s %s%s`" % [want, ivd.name, acc])
+		return
+	var wt: String = _conf_type(ivd.type)
+	var gt: String = _conf_type(field.type)
+	if wt != "" and gt != "" and gt != wt:
+		diagnostics.error(
+			"'%s.%s' is %s, but '%s' declares it as %s" % [cd.name, ivd.name, gt, iname, wt],
+			field.line, field.col,
+			"the property must have the type the interface declares: `%s %s%s`"
+				% [want, ivd.name, acc])
+		return
+	if ivd.accessor_requirement.has("set") and _conf_get_only(field):
+		diagnostics.error(
+			"'%s.%s' cannot be written, but '%s' declares it `{ set }`"
+				% [cd.name, ivd.name, iname],
+			field.line, field.col,
+			"add a `set(value):` block beside the `get:`, or drop `set` from the requirement")
+
+
+func _verify_iface_method(cd: GateAST._ClassDecl, iname: String, ifd: GateAST._FuncDecl,
+		provided: Dictionary, engine: String) -> void:
+	if engine != "" and ClassDB.class_has_method(engine, ifd.name):
+		return
+	var want: String = "func %s(%s) -> %s" % [ifd.name, _params_sig(ifd.params),
+		GateTypes.resolve(ifd.return_type) if ifd.return_type else "void"]
+	if not provided.has(ifd.name):
+		diagnostics.error(
+			"'%s' does not implement '%s.%s'" % [cd.name, iname, ifd.name],
+			cd.line, cd.col, "add: " + want)
+		return
+	var group: Array = provided[ifd.name]
+	if group.is_empty():
+		return
+	var best: Array = []
+	var best_fd: GateAST._FuncDecl = null
+	var other: GateAST._Stmt = null
+	for got in group:
+		if not (got is GateAST._FuncDecl):
+			if other == null:
+				other = got
+			continue
+		var gfd: GateAST._FuncDecl = got
+		if gfd.accessor:
+			continue
+		var why: Array = _conf_reasons(cd, iname, ifd, gfd)
+		if why.is_empty():
+			return
+		if best_fd == null or why.size() < best.size():
+			best_fd = gfd
+			best = why
+	if best_fd != null:
+		diagnostics.error(String(best[0]), best_fd.line, best_fd.col,
+			"'%s' declares: %s" % [iname, want])
+		return
+	if other == null:
+		return
+	diagnostics.error(
+		"'%s.%s' is %s, but '%s' declares it as a method"
+			% [cd.name, ifd.name, _conf_kind(other), iname],
+		other.line, other.col,
+		"calling it would fail at run time. Declare: " + want)
+
+
+func _conf_reasons(cd: GateAST._ClassDecl, iname: String, ifd: GateAST._FuncDecl,
+		gfd: GateAST._FuncDecl) -> Array:
+	var why: Array = []
+	var n: int = ifd.params.size()
+	if n < _conf_min_arity(gfd) or n > _conf_max_arity(gfd):
+		why.append("'%s.%s' takes %d parameter(s) but '%s' declares %d"
+			% [cd.name, gfd.name, gfd.params.size(), iname, n])
+		return why
+	if gfd.is_static != ifd.is_static:
+		why.append("'%s.%s' is %s, but '%s' declares %s" % [cd.name, gfd.name,
+			"static" if gfd.is_static else "an instance method", iname,
+			"a static method" if ifd.is_static else "an instance method"])
+	for i in n:
+		var wp: GateAST._Param = ifd.params[i]
+		var gp: GateAST._Param = gfd.params[i]
+		var wt: String = _conf_type(wp.type)
+		var gt: String = _conf_type(gp.type)
+		if wt == "" or gt == "" or gt == wt or gt == wt + "?":
+			continue
+		why.append("'%s.%s' takes '%s: %s' where '%s' declares '%s: %s'"
+			% [cd.name, gfd.name, gp.name, gt, iname, wp.name, wt])
+	var wr: String = _conf_type(ifd.return_type)
+	var gr: String = _conf_type(gfd.return_type)
+	if not (wr == "" or wr == "void" or gr == "" or gr == wr or wr == gr + "?"):
+		why.append("'%s.%s' returns %s where '%s' declares %s"
+			% [cd.name, gfd.name, gr, iname, wr])
+	return why
+
+
+func _conf_min_arity(fd: GateAST._FuncDecl) -> int:
+	var n: int = 0
+	for p in fd.params:
+		var pp: GateAST._Param = p
+		if pp.default == null and not pp.is_rest:
+			n += 1
+	return n
+
+
+func _conf_max_arity(fd: GateAST._FuncDecl) -> int:
+	for p in fd.params:
+		if (p as GateAST._Param).is_rest:
+			return 1 << 24
+	return fd.params.size()
+
+
+func _conf_type(t: GateAST._TypeRef) -> String:
+	if t == null:
+		return ""
+	var base: GateAST._TypeRef = t
+	if t.nullable:
+		base = copy_type(t)
+		base.nullable = false
+	var s: String = GateTypes.resolve(base)
+	if s == "" or s == "Variant":
+		s = base.describe()
+		if s == "" or s == "Variant" or s == "any":
+			return ""
+	return (s + "?") if t.nullable else s
+
+
+func _conf_kind(m) -> String:
+	if m is GateAST._SignalDecl:
+		return "a signal"
+	if m is GateAST._VarDecl:
+		return "a constant" if (m as GateAST._VarDecl).is_const else "a variable"
+	if m is GateAST._FuncDecl:
+		return "a method"
+	return "not a member GATE can judge"
+
+
+func _conf_get_only(vd: GateAST._VarDecl) -> bool:
+	if vd.is_const:
+		return true
+	return vd.get_ast != null and vd.set_ast == null and GateInject.inline_setter(vd) == ""
+
 
 
 func _conformance_members(cd: GateAST._ClassDecl) -> Dictionary:
@@ -2196,8 +2414,25 @@ func _conformance_members(cd: GateAST._ClassDecl) -> Dictionary:
 			continue
 		if ClassDB.class_exists(base):
 			return {"names": names, "engine": base, "known": true}
-		return {"names": names, "engine": "", "known": false}
+		return _conformance_from_base(names, cur.extends_type)
 	return {"names": names, "engine": "", "known": true}
+
+
+func _conformance_from_base(names: Dictionary, ext_t: GateAST._TypeRef) -> Dictionary:
+	var anc: Dictionary = _ancestry(ext_t)
+	if bool(anc["unknown"]):
+		return {"names": names, "engine": "", "known": false}
+	var funcs: Dictionary = anc["funcs"]
+	for fn in funcs:
+		if not names.has(fn):
+			names[fn] = []
+		if (funcs[fn] as Array)[0] != null:
+			(names[fn] as Array).append((funcs[fn] as Array)[0])
+	for dn in (anc["names"] as Dictionary):
+		if not names.has(dn):
+			names[dn] = []
+	return {"names": names, "engine": String(anc["engine"]), "known": true}
+
 
 
 func _params_sig(params: Array) -> String:
@@ -2496,20 +2731,42 @@ func _check_struct(cd: GateAST._ClassDecl) -> void:
 			cd.line, cd.col)
 	else:
 		cd.lowering = "class"
-		var why: String = "it has %d fields" % fields.size()
+		var why: String = "it has %d field%s" % [fields.size(), "" if fields.size() == 1 else "s"]
 		if has_methods:
 			why = "it declares constants or statics"
 			for m in cd.members:
 				if m is GateAST._FuncDecl:
 					why = "it declares methods"
 		elif fields.size() >= 2 and fields.size() <= 4:
-			why = "its fields are not all the same numeric type"
+			why = _struct_class_why(fields, field_types)
 		diagnostics.info(
 			"struct '%s' lowered to a class because %s; value semantics are kept by copying"
 				% [cd.name, why],
 			cd.line, cd.col,
 			"structs of 2-4 same-typed int/float fields lower to Vector2/3/4 and copy for free. "
 			+ "This one allocates on each copy - use `class` if you want reference semantics.")
+
+
+func _struct_class_why(fields: Array, field_types: Array) -> String:
+	var wide: PackedStringArray = PackedStringArray()
+	var all_float: bool = true
+	var all_int: bool = true
+	for i in field_types.size():
+		var k: String = String(field_types[i])
+		var fv: GateAST._VarDecl = fields[i]
+		if k == "f64" or k == "i64":
+			if not wide.has(k):
+				wide.append(k)
+		elif not (GateTypes.NARROWABLE_FLOAT.has(k) or GateTypes.NARROWABLE_INT.has(k)):
+			return "field '%s' is %s, which is not an int or a float" % [fv.name,
+				fv.type.describe() if fv.type != null else "untyped"]
+		if not (GateTypes.NARROWABLE_FLOAT.has(k) or k == "f64"):
+			all_float = false
+		if not (GateTypes.NARROWABLE_INT.has(k) or k == "i64"):
+			all_int = false
+	if not wide.is_empty() and (all_float or all_int):
+		return "`%s` is 64-bit and a Vector's components are 32-bit" % "` and `".join(wide)
+	return "its fields are not all the same numeric type"
 
 
 func _struct_cycle(target: String, f, seen: Dictionary) -> String:
@@ -2584,6 +2841,12 @@ func _check_namespace(cd: GateAST._ClassDecl) -> void:
 
 const REST_ARITY := -1
 
+const OVERLOADABLE_OPERATORS: Array = [
+	"+", "-", "*", "/", "%", "**",
+	"==", "!=", "<", ">", "<=", ">=",
+	"&", "|", "^", "<<", ">>",
+]
+
 
 func _link_inherited_overloads(members: Array, module_base: GateAST._TypeRef = null) -> void:
 	if module_base != null:
@@ -2636,6 +2899,7 @@ func _link_to_base(members: Array, first_base: String) -> void:
 
 
 func _process_overloads(members: Array) -> void:
+	_check_operator_arity(members)
 	var by_name: Dictionary = {}
 	for m in members:
 		if m is GateAST._FuncDecl:
@@ -2643,6 +2907,7 @@ func _process_overloads(members: Array) -> void:
 			if not by_name.has(fd.name):
 				by_name[fd.name] = []
 			by_name[fd.name].append(fd)
+	_check_generic_overload_clash(by_name)
 
 	var taken: Dictionary = {}
 	for m2 in members:
@@ -2664,11 +2929,31 @@ func _process_overloads(members: Array) -> void:
 			continue
 		var first: GateAST._FuncDecl = group[0]
 		if String(name).begins_with(ENGINE_PREFIX):
-			diagnostics.error(
-				"cannot overload '%s': names starting with '_' are reachable from the engine" % name,
-				first.line, first.col,
-				"engine callbacks and virtuals are called by name, so they must not be mangled. "
-				+ "Use distinct names, or default parameters.")
+			var symbols: PackedStringArray = PackedStringArray()
+			for f0 in group:
+				var sfd: GateAST._FuncDecl = f0
+				if sfd.is_operator and not symbols.has(sfd.operator_symbol):
+					symbols.append(sfd.operator_symbol)
+			var second: GateAST._FuncDecl = group[1]
+			if symbols.size() > 1:
+				diagnostics.error(
+					"operators '%s' cannot both be overloaded on one type"
+						% "' and '".join(symbols), second.line, second.col,
+					"GATE has no separate generated name for either of them, so both would "
+					+ "lower to the same function. Overload one of them here and give the "
+					+ "other a named method.")
+			elif symbols.size() == 1:
+				diagnostics.error(
+					"'operator %s' is declared more than once on this type" % symbols[0],
+					second.line, second.col,
+					"an operator is picked by its symbol, not by argument count, so it can "
+					+ "only be declared once per type.")
+			else:
+				diagnostics.error(
+					"cannot overload '%s': names starting with '_' are reachable from the engine" % name,
+					first.line, first.col,
+					"engine callbacks and virtuals are called by name, so they must not be mangled. "
+					+ "Use distinct names, or default parameters.")
 			continue
 		var by_arity: Dictionary = {}
 		for f in group:
@@ -2696,6 +2981,77 @@ func _process_overloads(members: Array) -> void:
 				mangled = "_" + mangled
 			taken[mangled] = true
 			fd2.mangled_name = mangled
+
+
+func _check_generic_overload_clash(by_name: Dictionary) -> void:
+	for n in by_name:
+		var decls: Array = by_name[n]
+		if decls.size() < 2:
+			continue
+		var generic = null
+		var plain = null
+		for d in decls:
+			var fd: GateAST._FuncDecl = d
+			if fd.generic_params.is_empty():
+				if plain == null:
+					plain = fd
+			elif generic == null:
+				generic = fd
+		if generic == null or plain == null:
+			continue
+		diagnostics.error(
+			"'%s' is declared both generic and not, and the two cannot share a name" % n,
+			(plain as GateAST._FuncDecl).line, (plain as GateAST._FuncDecl).col,
+			("the generic one is monomorphised to `__%s_<type>` while the plain one is "
+				% n
+			+ "an arity overload named `__%s_<count>`, so a call resolves to one naming "
+				% n
+			+ "scheme or the other and the output refers to a function nobody wrote. "
+			+ "Rename one of them."))
+
+
+func _check_operator_arity(members: Array) -> void:
+	for m in members:
+		if not (m is GateAST._FuncDecl):
+			continue
+		var fd: GateAST._FuncDecl = m
+		if not fd.is_operator:
+			continue
+		var sym: String = fd.operator_symbol
+		var form: String = "`operator %s(other: T) -> T`" % sym
+		if not OVERLOADABLE_OPERATORS.has(sym):
+			diagnostics.error(
+				"'%s' is not an operator GATE can overload" % sym, fd.line, fd.col,
+				"only a binary operator can be overloaded, and '%s' is not one of them: " % sym
+				+ ", ".join(PackedStringArray(OVERLOADABLE_OPERATORS))
+				+ ". Use a named method instead.")
+			continue
+		if fd.params.is_empty():
+			diagnostics.error(
+				"'operator %s' declares no parameters, but an operator overload takes exactly one" % sym,
+				fd.line, fd.col,
+				"GATE has no unary operator overloads: every one is binary, with the left "
+				+ "operand as `self` and the right one as the single parameter. Write "
+				+ form + ", or a named method for the unary form.")
+			continue
+		if fd.params.size() > 1:
+			diagnostics.error(
+				"'operator %s' declares %d parameters, but an operator overload takes exactly one"
+					% [sym, fd.params.size()], fd.line, fd.col,
+				"the left operand is `self`, so the only parameter is the right one: "
+				+ form + ".")
+			continue
+		var only: GateAST._Param = fd.params[0]
+		if only.is_rest:
+			diagnostics.error(
+				"'operator %s' cannot take a `...rest` parameter" % sym, fd.line, fd.col,
+				"an operator is always called with exactly one argument, the right operand, "
+				+ "so a rest parameter would never collect more than one. Write " + form + ".")
+		elif only.default != null:
+			diagnostics.error(
+				"'operator %s' cannot give its parameter a default" % sym, fd.line, fd.col,
+				"an operator is always called with exactly one argument, the right operand, "
+				+ "so the default could never be used. Write " + form + ".")
 
 
 var _tp_generics: Dictionary = {}
@@ -2832,6 +3188,23 @@ func _tp_stmt(s, scopes: Array) -> void:
 		_tp_func((s as GateAST._FuncDecl).params, (s as GateAST._FuncDecl).body, scopes)
 
 
+func _check_erased_pattern(p: GateAST._RawExpr) -> void:
+	var name: String = p.text.strip_edges()
+	if interfaces.has(name):
+		diagnostics.error(
+			"'%s' is an interface, so it has no runtime name to match against" % name,
+			p.line, p.col,
+			("a bare type name is GDScript's equality pattern, and an interface is erased, "
+			+ "so nothing of that name exists at run time. Bind it instead: `%s x:` tests "
+			+ "it with `is`.") % name)
+	elif traits.has(name):
+		diagnostics.error(
+			"'%s' is a trait, so it has no runtime name to match against" % name,
+			p.line, p.col,
+			("a trait is inlined into each class that uses it and never becomes a type. "
+			+ "Match on the classes themselves, or give '%s' a method to ask.") % name)
+
+
 func _tp_match(mt: GateAST._MatchStmt, scopes: Array) -> void:
 	_tp_expr(mt.subject, scopes)
 	var subject_t: GateAST._TypeRef = _tp_path_type(mt.subject, scopes)
@@ -2851,6 +3224,7 @@ func _tp_match(mt: GateAST._MatchStmt, scopes: Array) -> void:
 				binds[tp.bind_name] = null
 				_tp_pattern_types[tp.type] = true
 			elif p is GateAST._RawExpr:
+				_check_erased_pattern(p)
 				for bn in GateInfer._var_binds((p as GateAST._RawExpr).text):
 					binds[bn] = null
 		arm.append(binds)

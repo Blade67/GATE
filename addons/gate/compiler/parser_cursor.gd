@@ -14,6 +14,8 @@ var _lines: PackedStringArray = []
 var _panic: bool = false
 
 var _expr_depth: int = 0
+var _lambda_depth: int = 0
+var _tern_depth: int = 0
 var _depth_reported: bool = false
 
 var _block_depth: int = 0
@@ -38,6 +40,7 @@ var _saw_alias: bool = false
 var _saw_gate_type: bool = false
 
 var known_generics: Dictionary = {}
+var blanked_lines: Dictionary = {}  ## lines `@if` compiled out, from the preprocessor
 var known_generic_funcs: Dictionary = {}
 var known_aliases: Dictionary = {}
 var _generic_names: Dictionary = {}
@@ -380,7 +383,28 @@ func _match_kw(v: String) -> bool:
 func _expect_op(v: String, ctx: String) -> bool:
 	if _match_op(v):
 		return true
-	_err("expected '%s' %s, found '%s'" % [v, ctx, _cur().value])
+	_err("expected '%s' %s, found %s" % [v, ctx, GateLexer.describe(_cur())])
+	return false
+
+
+func _expect_closer(v: String, ctx: String, errors_before: int) -> bool:
+	if _match_op(v):
+		return true
+	if diagnostics.error_count() > errors_before:
+		return false
+	if _inside_unclosed_bracket():
+		return false
+	_err("expected '%s' %s, found %s" % [v, ctx, GateLexer.describe(_cur())])
+	return false
+
+
+func _inside_unclosed_bracket() -> bool:
+	var j: int = _i - 1
+	while j >= 0:
+		var t: GateLexer._Token = _toks[j]
+		if t.type == GateLexer._T.OP and t.extra == GateLexer.UNCLOSED:
+			return true
+		j -= 1
 	return false
 
 

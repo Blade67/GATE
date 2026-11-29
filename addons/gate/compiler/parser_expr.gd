@@ -21,25 +21,50 @@ func _parse_lambda_inline_body(_limit_line: int = 0) -> Array:
 const MAX_EXPR_DEPTH := 48
 
 
+const MAX_TERNARY_DEPTH := 180
+
+
+func _too_deep(limit: int) -> GateAST._Expr:
+	var t: GateLexer._Token = _cur()
+	if not _depth_reported:
+		diagnostics.error(
+			"expression nests more than %d levels deep" % (limit - 1), t.line, t.col,
+			"GATE's parser is written in GDScript and recurses once per level, so it "
+			+ "runs out of stack well before Godot's own parser does. Split the "
+			+ "expression into named intermediates.")
+		_depth_reported = true
+		_panic = true
+		diagnostics.seal()
+	var bad: GateAST._Literal = GateAST._Literal.new()
+	bad.at(t.line, t.col)
+	bad.raw = "null"
+	return bad
+
+
 func _parse_expr() -> GateAST._Expr:
 	if _expr_depth >= MAX_EXPR_DEPTH:
-		var t: GateLexer._Token = _cur()
-		if not _depth_reported:
-			diagnostics.error(
-				"expression nests more than %d levels deep" % MAX_EXPR_DEPTH, t.line, t.col,
-				"GATE's parser is written in GDScript and recurses once per level, so it "
-				+ "runs out of stack well before Godot's own parser does. Split the "
-				+ "expression into named intermediates.")
-			_depth_reported = true
-			_panic = true
-			diagnostics.seal()
-		var bad: GateAST._Literal = GateAST._Literal.new()
-		bad.at(t.line, t.col)
-		bad.raw = "null"
-		return bad
+		return _too_deep(MAX_EXPR_DEPTH)
 	_expr_depth += 1
 	var e: GateAST._Expr = _parse_cast()
 	_expr_depth -= 1
+	return e
+
+
+func _parse_lambda_value() -> GateAST._Expr:
+	if _expr_depth >= MAX_EXPR_DEPTH:
+		return _too_deep(MAX_EXPR_DEPTH)
+	_expr_depth += 1
+	var e: GateAST._Expr = _parse_ternary()
+	_expr_depth -= 1
+	return e
+
+
+func _parse_ternary_arm() -> GateAST._Expr:
+	if _tern_depth >= MAX_TERNARY_DEPTH:
+		return _too_deep(MAX_TERNARY_DEPTH)
+	_tern_depth += 1
+	var e: GateAST._Expr = _parse_ternary()
+	_tern_depth -= 1
 	return e
 
 
@@ -62,9 +87,9 @@ func _parse_ternary() -> GateAST._Expr:
 		var t: GateAST._Ternary = GateAST._Ternary.new()
 		t.at(e.line, e.col)
 		t.if_true = e
-		t.cond = _parse_ternary()
+		t.cond = _parse_ternary_arm()
 		if _match_kw("else"):
-			t.if_false = _parse_ternary()
+			t.if_false = _parse_ternary_arm()
 		else:
 			_err("expected 'else' in a ternary expression")
 		return t
@@ -365,9 +390,9 @@ func _parse_cast_tail(e: GateAST._Expr) -> GateAST._Expr:
 			var tern: GateAST._Ternary = GateAST._Ternary.new()
 			tern.at(e.line, e.col)
 			tern.if_true = e
-			tern.cond = _parse_ternary()
+			tern.cond = _parse_ternary_arm()
 			if _match_kw("else"):
-				tern.if_false = _parse_ternary()
+				tern.if_false = _parse_ternary_arm()
 			else:
 				_err("expected 'else' in a ternary expression")
 			e = tern
@@ -443,6 +468,7 @@ func _parse_postfix() -> GateAST._Expr:
 			e = m2
 		elif _check_op("["):
 			var t3: GateLexer._Token = _advance()
+			var ix_errs: int = diagnostics.error_count()
 			var ix: GateAST._Index = GateAST._Index.new()
 			ix.at(t3.line, t3.col)
 			ix.target = e
@@ -462,10 +488,11 @@ func _parse_postfix() -> GateAST._Expr:
 				ix.target = outer
 				ix.index = _parse_expr()
 				_skip_newlines()
-			_expect_op("]", "to close the index")
+			_expect_closer("]", "to close the index", ix_errs)
 			e = ix
 		elif _check_op("?["):
 			var t4: GateLexer._Token = _advance()
+			var ix2_errs: int = diagnostics.error_count()
 			var ix2: GateAST._Index = GateAST._Index.new()
 			ix2.at(t4.line, t4.col)
 			ix2.target = e
@@ -473,10 +500,11 @@ func _parse_postfix() -> GateAST._Expr:
 			_skip_newlines()
 			ix2.index = _parse_expr()
 			_skip_newlines()
-			_expect_op("]", "to close the index")
+			_expect_closer("]", "to close the index", ix2_errs)
 			e = ix2
 		elif _check_op("("):
 			var t5: GateLexer._Token = _advance()
+			var call_errs: int = diagnostics.error_count()
 			var c: GateAST._Call = GateAST._Call.new()
 			c.at(t5.line, t5.col)
 			c.callee = e
@@ -491,7 +519,7 @@ func _parse_postfix() -> GateAST._Expr:
 					break
 				_skip_newlines()
 			c.end_line = _cur().line
-			_expect_op(")", "to close the call")
+			_expect_closer(")", "to close the call", call_errs)
 			e = c
 		elif _check_op("{") and e is GateAST._Ident and _is_type_looking((e as GateAST._Ident).name):
 			var t6: GateLexer._Token = _advance()
@@ -605,13 +633,15 @@ func _parse_primary() -> GateAST._Expr:
 		if _arrow_ahead():
 			return _parse_arrow_lambda()
 		_advance()
+		var group_errs: int = diagnostics.error_count()
 		_skip_newlines()
 		var inner: GateAST._Expr = _parse_expr()
 		_skip_newlines()
-		_expect_op(")", "to close the group")
+		_expect_closer(")", "to close the group", group_errs)
 		return inner
 	if t.is_op("["):
 		_advance()
+		var arr_errs: int = diagnostics.error_count()
 		var arr: GateAST._ArrayLit = GateAST._ArrayLit.new()
 		arr.at(t.line, t.col)
 		_skip_newlines()
@@ -624,10 +654,11 @@ func _parse_primary() -> GateAST._Expr:
 				break
 			_skip_newlines()
 		arr.end_line = _cur().line
-		_expect_op("]", "to close the array literal")
+		_expect_closer("]", "to close the array literal", arr_errs)
 		return arr
 	if t.is_op("{"):
 		_advance()
+		var dict_errs: int = diagnostics.error_count()
 		var d: GateAST._DictLit = GateAST._DictLit.new()
 		d.at(t.line, t.col)
 		_skip_newlines()
@@ -654,7 +685,7 @@ func _parse_primary() -> GateAST._Expr:
 				break
 			_skip_newlines()
 		d.end_line = _cur().line
-		_expect_op("}", "to close the dictionary literal")
+		_expect_closer("}", "to close the dictionary literal", dict_errs)
 		return d
 	if t.is_kw("func"):
 		return _parse_lambda()
@@ -667,7 +698,20 @@ func _parse_primary() -> GateAST._Expr:
 		kid.name = t.value
 		return kid
 
-	_err("unexpected token '%s'" % t.value)
+	if not _inside_unclosed_bracket():
+		if t.type == GateLexer._T.INDENT:
+			_err("unexpected indentation",
+				"this line is indented deeper than the block it belongs to; line it up with "
+				+ "the statements around it")
+		elif t.value == "":
+			var after: String = _operand_awaited()
+			if after != "":
+				_err("expected a value after '%s', found %s" % [after, GateLexer.describe(t)],
+					"'%s' needs something to work on: the line ends first" % after)
+			else:
+				_err("expected an expression, found %s" % GateLexer.describe(t))
+		else:
+			_err("unexpected token '%s'" % t.value)
 	_advance()
 	var re: GateAST._RawExpr = GateAST._RawExpr.new()
 	re.at(t.line, t.col)
@@ -675,11 +719,23 @@ func _parse_primary() -> GateAST._Expr:
 	return re
 
 
+const MAX_LAMBDA_DEPTH := 24
+
+
 func _parse_lambda() -> GateAST._Expr:
+	if _lambda_depth >= MAX_LAMBDA_DEPTH:
+		return _too_deep(MAX_LAMBDA_DEPTH)
+	_lambda_depth += 1
+	var out: GateAST._Expr = _parse_lambda_body()
+	_lambda_depth -= 1
+	return out
+
+
+func _parse_lambda_body() -> GateAST._Expr:
 	var kw: GateLexer._Token = _advance()
 	var lam: GateAST._Lambda = GateAST._Lambda.new()
 	lam.at(kw.line, kw.col)
-	if _check(GateLexer._T.IDENT):
+	if _at_name():
 		lam.name = _advance().value  # optional lambda name
 	_expect_op("(", "in a lambda")
 	lam.params = _parse_params()
@@ -744,7 +800,7 @@ func _parse_arrow_lambda() -> GateAST._Expr:
 	lam.params = _parse_params()
 	_expect_op(")", "to close the arrow lambda's parameters")
 	_expect_op("=>", "before the arrow lambda's value")
-	var value: GateAST._Expr = _parse_ternary()
+	var value: GateAST._Expr = _parse_lambda_value()
 	var r: GateAST._ReturnStmt = GateAST._ReturnStmt.new()
 	r.at(value.line, value.col)
 	r.value = value
@@ -1017,3 +1073,20 @@ func _parse_params() -> Array:
 			break
 		_skip_newlines()
 	return out
+
+
+const AWAITING_OPERAND := ["not", "and", "or", "in", "is", "as", "await", "return", "elif",
+	"while", "if", "else"]
+
+
+func _operand_awaited() -> String:
+	if _i <= 0:
+		return ""
+	var p: GateLexer._Token = _toks[_i - 1]
+	if p.line != _cur().line:
+		return ""
+	if p.type == GateLexer._T.OP and not p.value in [")", "]", "}", ":", ";", ","]:
+		return p.value
+	if p.type == GateLexer._T.KEYWORD and AWAITING_OPERAND.has(p.value):
+		return p.value
+	return ""

@@ -71,6 +71,15 @@ func _expr(e) -> String:
 		var nsq: String = _namespace_qualifier(iname) if gb == "" else ""
 		if nsq != "":
 			return "%s.%s" % [nsq, _member_name(nsq, iname)]
+		if (gb == "" and e != _bare_shorthand_exempt and not _fn_locals.has(iname)
+				and _overloads.has(iname) and _overload_declared_by_chain(iname, _cur_class)):
+			diagnostics.error(
+				"'%s' is overloaded, so the name on its own is not a value" % iname,
+				e.line, e.col,
+				"each arity is generated as a function of its own, so there is no single "
+				+ "Callable named '%s'. Name the one you want by wrapping it: " % iname
+				+ "`func(a): return %s(a)`." % iname)
+			return iname
 		if gb == "" and not _fn_locals.has(iname):
 			return _member_name(_scope_class, iname)   # a `priv` member is `_name`
 		return iname
@@ -187,7 +196,8 @@ func _expr(e) -> String:
 		var owner_key: String = _declared_type_of(m.target)
 		if owner_key == "":
 			owner_key = _name_key(_scope_class, _static_type_of(m.target))
-		if owner_key != "" and _soa_fields.has("%s#%s" % [owner_key, m.name]):
+		if owner_key != "" and (_soa_fields.has("%s#%s" % [owner_key, m.name])
+				or _external_soa_field(owner_key, m.name)):
 			diagnostics.error("'%s' is an @soa array and cannot be reached through an instance"
 					% m.name, m.line, m.col,
 				"@soa keeps each field in its own array, so '%s.%s' is not one value. " % [
@@ -302,11 +312,12 @@ func _expr(e) -> String:
 
 	if e is GateAST._CastExpr:
 		var ce: GateAST._CastExpr = e
-		if ce.type != null and ce.type.array_depth == 0 and not _is_known_native(ce.type.name) \
-				and _looks_like_interface(ce.type.name):
+		var cname: String = _iface_unqualified(ce.type.name) if ce.type != null else ""
+		if ce.type != null and ce.type.array_depth == 0 and not _is_known_native(cname) \
+				and _looks_like_interface(cname):
 			_want_iface_helper()
 			return ("(func(__gate_v): return (__gate_v if __gate_is(__gate_v, \"%s\") else null))"
-				% ce.type.name) + ".call(%s)" % _expr(ce.operand)
+				% cname) + ".call(%s)" % _expr(ce.operand)
 		var inner: String = _expr(ce.operand)
 		# A lambda body extends as far right as it can, so it needs parentheses before
 		# the cast or the cast lands inside the body.
@@ -416,6 +427,9 @@ func _eqv_text(b: GateAST._Binary) -> String:
 		return "%s.%s" % [_struct_class_text(es), _eq_helper(_struct_of(es), "_gate_eqv")]
 	if _against_null(b) or not _structs_visible():
 		return ""
+	var cs: String = _eq_container_struct(b)
+	if cs != "":
+		return "%s.%s" % [_struct_class_text(cs), _eq_helper(_struct_of(cs), "_gate_eqv")]
 	if _static_type_of(b.left) != "" or _static_type_of(b.right) != "":
 		return ""
 	if not (_may_hold_struct(b.left) or _may_hold_struct(b.right)):
@@ -426,11 +440,48 @@ func _eqv_text(b: GateAST._Binary) -> String:
 func _in_struct_text(b: GateAST._Binary) -> String:
 	var ct: GateAST._TypeRef = _container_tref(b.right)
 	if not _is_array_tref(ct):
-		return ""
+		var ls: String = _struct_in_container(b.right) if b.right is GateAST._ArrayLit else ""
+		if ls == "" or (_ops_of(ls) as Dictionary).has("=="):
+			return ""
+		return "%s.%s" % [_struct_class_text(ls), _eq_helper(_struct_of(ls), "_gate_index")]
 	var et: GateAST._TypeRef = _array_elem(ct)
 	if et == null or et.array_depth != 0 or not _is_value_class(et.name):
 		return ""
 	return "%s.%s" % [_struct_class_text(et.name), _eq_helper(_struct_of(et.name), "_gate_index")]
+
+
+func _eq_container_struct(b: GateAST._Binary) -> String:
+	for side in [b.left, b.right]:
+		var sname: String = _struct_in_container(side)
+		if sname != "" and not (_ops_of(sname) as Dictionary).has("=="):
+			return sname
+	return ""
+
+
+func _struct_in_container(e) -> String:
+	if e is GateAST._ArrayLit:
+		for el in (e as GateAST._ArrayLit).elements:
+			var en: String = _elem_struct_name(el)
+			if en != "":
+				return en
+		return ""
+	if e is GateAST._DictLit:
+		for dv in (e as GateAST._DictLit).values:
+			var dn: String = _elem_struct_name(dv)
+			if dn != "":
+				return dn
+		return ""
+	var tr: GateAST._TypeRef = _container_tref(e)
+	if tr == null or not (_is_array_tref(tr) or not _dict_parts(tr).is_empty()):
+		return ""
+	return _innermost_struct(tr)
+
+
+func _elem_struct_name(e) -> String:
+	var t: String = _static_type_of(e)
+	if _is_value_class(t):
+		return t
+	return _struct_in_container(e)
 
 
 func _name_rebound(n: String) -> bool:
@@ -562,6 +613,21 @@ func _tmp_ident(name: String, at_node) -> GateAST._Ident:
 	id.at(at_node.line, at_node.col)
 	id.name = name
 	return id
+
+
+func _external_soa_field(owner: String, name: String) -> bool:
+	if not _reg_classes.has(owner):
+		return false
+	var decl = _reg_classes[owner]
+	if not (decl is GateAST._ClassDecl):
+		return false
+	for m in (decl as GateAST._ClassDecl).members:
+		if not (m is GateAST._VarDecl) or String((m as GateAST._VarDecl).name) != name:
+			continue
+		for a in (m as GateAST._VarDecl).annotations:
+			if (a as GateAST._Annotation).name == "soa":
+				return true
+	return false
 
 
 func _emit_safe_member(m: GateAST._Member) -> String:
@@ -824,7 +890,7 @@ func _copy_value(e) -> String:
 		if members.is_empty():
 			if (_structs_visible() and _static_type_of(e) == "" and _declared_type_of(e) == ""
 					and _may_hold_struct(e)):
-				return _guard_value(e)
+				return _guard_deep(e) if _fresh_container_call(e) else _guard_value(e)
 			return _expr(e)
 		return _with_once(e, _postfix_base(e), func(n: String) -> String:
 			var tests: PackedStringArray = PackedStringArray()
@@ -863,6 +929,33 @@ func _with_once(e, text: String, build: Callable) -> String:
 
 func _guard_value(e) -> String:
 	return _guarded_copy(_expr(e))
+
+
+const FRESH_CONTAINER_METHODS := ["duplicate", "slice", "filter", "values"]
+
+
+static func _fresh_container_call(e) -> bool:
+	if not (e is GateAST._Call) or not ((e as GateAST._Call).callee is GateAST._Member):
+		return false
+	var cm: GateAST._Member = (e as GateAST._Call).callee
+	return not cm.safe and FRESH_CONTAINER_METHODS.has(cm.name)
+
+
+func _guard_deep(e) -> String:
+	var owner: String = _guard_owner()
+	if owner == "" or _no_hoist_ctx() != "":
+		return _guard_value(e)
+	var t: String = _new_tmp()
+	var i: String = _new_tmp()
+	var k: String = _new_tmp()
+	_hoist("var %s = %s" % [t, _expr(e)])
+	_hoist("if %s is Array:" % t)
+	_hoist("	for %s in %s.size():" % [i, t])
+	_hoist("		%s[%s] = %s(%s[%s])" % [t, i, owner, t, i])
+	_hoist("elif %s is Dictionary:" % t)
+	_hoist("	for %s in %s:" % [k, t])
+	_hoist("		%s[%s] = %s(%s[%s])" % [t, k, owner, t, k])
+	return t
 
 
 func _union_struct_members(e) -> Array:
@@ -1181,6 +1274,31 @@ func _shorthand_value_error(id: GateAST._Ident, canonical_text: String, offer_se
 			hint += ", or turn on Project Settings > Gate > Features > Shorthand Types"
 	diagnostics.error("'%s' is a type name, not a value" % id.name, id.line, id.col, hint)
 	return "null"
+
+
+func _pattern_struct_ctor_error(text: String, base_line: int, base_col: int) -> bool:
+	var toks: Array = GateLexer.new().tokenize(text, GateDiagnostics.new(), base_line)
+	for i in toks.size():
+		var t: GateLexer._Token = toks[i]
+		if t.type != GateLexer._T.IDENT:
+			continue
+		var nxt: GateLexer._Token = toks[i + 1] if i + 1 < toks.size() else null
+		if nxt == null or not nxt.is_op("("):
+			continue
+		var prev: GateLexer._Token = toks[i - 1] if i > 0 else null
+		if prev != null and (prev.is_op(".") or prev.is_kw("var")):
+			continue
+		if _struct_of(t.value).is_empty():
+			continue
+		var col: int = t.col + (base_col - 1) if t.line == base_line else t.col
+		diagnostics.error(
+			"`%s(...)` builds a struct, and a match pattern can only hold a constant, a "
+				% t.value + "name, or `A.B`",
+			t.line, col,
+			"bind the subject and compare in a guard instead: `var x when x == %s(...):`"
+				% t.value)
+		return true
+	return false
 
 
 ## A match pattern is captured as raw source text at parse time, never as an
@@ -1644,7 +1762,41 @@ func _paren_below(e, floor_prec: int) -> String:
 	return s
 
 
+func _comparison_chain(b: GateAST._Binary) -> String:
+	var chain: Array = _chain_of(b)
+	if chain.is_empty():
+		return ""
+	var operands: Array = chain[0]
+	var ops: Array = chain[1]
+	var texts: Array = []
+	for i in operands.size():
+		var raw: String = _paren_below(operands[i], int(PREC["<"]) + 1)
+		if i > 0 and i < operands.size() - 1 and not _stable(operands[i], raw):
+			var tmp: String = _new_tmp()
+			_hoist("var %s = %s" % [tmp, raw])
+			raw = tmp
+		texts.append(raw)
+	var parts: PackedStringArray = PackedStringArray()
+	for i in ops.size():
+		parts.append("%s %s %s" % [texts[i], ops[i], texts[i + 1]])
+	return " and ".join(parts)
+
+
 func _emit_binary(b: GateAST._Binary) -> String:
+	var chain_text: String = _comparison_chain(b)
+	if chain_text != "":
+		return chain_text
+	var blocked: Dictionary = _chain_overload_block(b)
+	if not blocked.is_empty():
+		var other: String = String(blocked["right"])
+		var other_text: String = ("'%s'" % other) if other != "" else "the operand after it"
+		diagnostics.error("'%s' overloads '%s', so this is not a comparison chain"
+				% [blocked["type"], blocked["op"]], b.line, b.col,
+			("GATE chains a comparison only where GDScript could not have meant it, and an "
+				+ "overloaded '%s' is reached through the operator itself, so this keeps "
+				+ "GDScript's own reading: the first comparison's bool result is compared "
+				+ "with %s, which Godot refuses to load. Write it as two comparisons joined "
+				+ "with 'and'") % [blocked["op"], other_text])
 	var sops: Dictionary = _ops_of(_static_type_of(b.left))
 	var low: String = _binary_lowering(b)
 	if low != "" and (sops.has(b.op) or b.op == "!=" and sops.has("==")):
@@ -1718,6 +1870,8 @@ func _emit_binary(b: GateAST._Binary) -> String:
 			if int(PREC.get(child.op, PREC_ATOM)) < int(PREC.get(nb.op, PREC_ATOM)):
 				break
 			if child.op == "and" or child.op == "or" or child.op == "not in":
+				break
+			if not _chain_of(child).is_empty():
 				break
 			chain.append(nb)
 			node = child
@@ -1808,9 +1962,29 @@ func _mapped_type_for_test(t: GateAST._TypeRef) -> String:
 	return mapped
 
 
+func _refuse_vector_iface_test(ie: GateAST._IsExpr, tname: String) -> void:
+	var vst: Dictionary = _vector_struct_of(ie.operand)
+	if vst.is_empty():
+		return
+	var decl = vst.get("decl", null)
+	var declared: bool = decl is GateAST._ClassDecl 		and (decl as GateAST._ClassDecl).interface_names.has(tname)
+	var hint: String = ("give the struct a method so it lowers to a class and can carry '%s', "
+		% tname + "or test its fields instead")
+	if not declared:
+		hint = ("'%s' does not implement '%s', and a %s could not carry it if it did. "
+			% [vst["name"], tname, vst["vector"]]
+			+ "Test its fields, or use a class if the value needs an identity.")
+	diagnostics.error(
+		"struct '%s' is stored as a %s, which carries no record of what it implements, "
+			% [vst["name"], vst["vector"]]
+		+ "so `is %s` can never be true" % tname,
+		ie.type.line, ie.type.col, hint)
+
+
 func _emit_is(ie: GateAST._IsExpr) -> String:
-	var tname: String = ie.type.name
+	var tname: String = _iface_unqualified(ie.type.name)
 	if not _is_known_native(tname) and _looks_like_interface(tname):
+		_refuse_vector_iface_test(ie, tname)
 		_want_iface_helper()
 		var expr: String = "__gate_is(%s, \"%s\")" % [_paren_below(ie.operand, PREC_TYPE_TEST), tname]
 		return "not " + expr if ie.negated else expr

@@ -134,6 +134,9 @@ func set_registry(reg, self_path: String) -> void:
 	for gname in reg.generics:
 		if not reg.top_level.has(gname):
 			continue
+		var gdecl = reg.generics[gname]
+		if gdecl is GateAST._ClassDecl and (gdecl as GateAST._ClassDecl).is_global:
+			_global_generics[gname] = true
 		var gorigin: String = reg.origin.get(gname, "")
 		if gorigin != "" and gorigin != self_path:
 			_extern_generics[gname] = gorigin
@@ -226,7 +229,7 @@ func _value_shadows(n: String) -> bool:
 
 
 func _extern_generic_alias(name: String) -> String:
-	if not _extern_generics.has(name):
+	if not _extern_generics.has(name) or _global_generics.has(name):
 		return ""
 	if _local_types.has(name) or _base_names.has(name):
 		return ""
@@ -418,17 +421,24 @@ func _index_external_structs(own: Dictionary) -> void:
 		_index_struct(name, _external_structs[name])
 
 
-func _index_generics(members: Array) -> void:
+## A generic function declared inside a class -> that class. A monomorphisation of it
+## belongs inside the class, not at the top of the file.
+var _generic_fn_owner: Dictionary = {}
+
+
+func _index_generics(members: Array, owner: GateAST._ClassDecl = null) -> void:
 	for m in members:
 		if m is GateAST._ClassDecl:
 			var cd: GateAST._ClassDecl = m
 			if not cd.generic_params.is_empty():
 				_generics[cd.name] = cd
-			_index_generics(cd.members)
+			_index_generics(cd.members, cd)
 		elif m is GateAST._FuncDecl:
 			var fd: GateAST._FuncDecl = m
 			if not fd.generic_params.is_empty():
 				_generics[fd.name] = fd
+				if owner != null:
+					_generic_fn_owner[fd] = owner
 
 
 func _collect_instantiations(members: Array) -> void:
@@ -441,6 +451,10 @@ func _collect_instantiations(members: Array) -> void:
 			_note_type(fd.return_type)
 			for p in fd.params:
 				_note_type((p as GateAST._Param).type)
+				# A default value is code, and `first<T>([v])` written in one is an
+				# instantiation like any other. Walking only the types meant the real
+				# monomorphisation was never emitted at all.
+				_note_expr((p as GateAST._Param).default)
 			_collect_instantiations(fd.body)
 		elif m is GateAST._ClassDecl:
 			var cd: GateAST._ClassDecl = m
@@ -559,8 +573,12 @@ static func _normalized(t: GateAST._TypeRef) -> GateAST._TypeRef:
 	if t.is_union():
 		var by_part: Dictionary = {}
 		_collect_union_members(t, by_part)
+		# Written order, not sorted order. Flattening and deduplicating is what makes
+		# `<int | str>` and `<str | int | int>` one type; the *order* only decides a
+		# field's default, and a hand-written `<int | float> u` defaults to `0` - the
+		# first member written - while the sorted list made `Box<<int | float>>`
+		# default to `0.0`.
 		var keys: Array = by_part.keys()
-		keys.sort()
 		var members: Array = []
 		for k in keys:
 			members.append(_normalized(by_part[k]))
@@ -611,11 +629,18 @@ func _subst_value(arg: GateAST._TypeRef) -> String:
 		bare.name = arg.name
 		bare.generic_args = arg.generic_args
 		return _map_type_core(bare, false)
-	return arg.name if GateTypes.PACKED.has(arg.name) else GateTypes.canonical(arg.name)
+	# The same rule the mangled name uses, so the emitted body does not depend on
+	# whether `Box<int>` or `Box<i32>` was the instantiation that registered first.
+	return GateParser._mangle_width(arg.name)
+
+
+## Rounds of "instantiating X revealed that Y is needed" before giving up. A budget,
+## not a bound: running out is reported, not truncated.
+const GENERIC_CLOSE_PASSES := 32
 
 
 func _close_instantiations() -> void:
-	for _pass in 8:
+	for _pass in GENERIC_CLOSE_PASSES:
 		var before: int = _instantiations.size()
 		for key in _instantiations.keys():
 			var entry: Array = _instantiations[key]
@@ -632,15 +657,38 @@ func _close_instantiations() -> void:
 				_note_type(efd.return_type)
 				for ep in efd.params:
 					_note_type((ep as GateAST._Param).type)
+					_note_expr((ep as GateAST._Param).default)
 				_collect_instantiations(efd.body)
 			else:
-				_collect_instantiations((entry[0] as GateAST._ClassDecl).members)
+				var ecd: GateAST._ClassDecl = entry[0]
+				# `class Derived<T> extends Base<T>` needs `Base<int>` emitted too. The
+				# member walk never looks at the class's own `extends`, so
+				# `__Derived_int extends __Base_int` came out with no `__Base_int` unless
+				# something else in the file happened to instantiate it.
+				_note_type(ecd.extends_type)
+				_collect_instantiations(ecd.members)
 			_subst = saved
 			_subst_depth = saved_depth
 			_subst_types = saved_types
 			_subst_nullable = saved_nullable
 		if _instantiations.size() == before:
 			return
+	# Out of rounds and still growing. A generic that instantiates itself with a bigger
+	# type argument each time has no finite set of instantiations, and truncating it
+	# emitted calls to a monomorphisation nothing ever wrote - `ok=true`, no diagnostic,
+	# output Godot refuses. The last key added is the deepest one, so its template is
+	# the one doing it.
+	var keys: Array = _instantiations.keys()
+	var last: Object = (_instantiations[keys[keys.size() - 1]] as Array)[0]
+	diagnostics.error(
+		"instantiating '%s' needs a bigger instantiation of itself every time, so the "
+			% String(last.get("name"))
+		+ "set of instantiations never closes (gave up after %d rounds)"
+			% GENERIC_CLOSE_PASSES,
+		int(last.get("line")), int(last.get("col")),
+		"`Box<Box<T>>` written inside `Box<T>` needs `Box<Box<int>>`, which needs "
+		+ "`Box<Box<Box<int>>>`, and so on. Give the recursive use a concrete type "
+		+ "argument.")
 
 
 func _note_type(t: GateAST._TypeRef) -> void:
@@ -653,6 +701,7 @@ func _note_type(t: GateAST._TypeRef) -> void:
 	if not t.generic_args.is_empty() and _generics.has(t.name):
 		var st: GateAST._TypeRef = _substituted(t)
 		var mangled: String = _generic_name(st)
+		var sig: String = GateParser.generic_sig(st)
 		if not _instantiations.has(mangled):
 			var decl = _generics[t.name]
 			var sub: Dictionary = {}
@@ -670,29 +719,44 @@ func _note_type(t: GateAST._TypeRef) -> void:
 					if _is_shape(ga):
 						full[decl.generic_params[i]] = _normalized(GateChecker.copy_type(ga))
 			if not _names_template_param(st):
-				_instantiations[mangled] = [decl, sub, depths, full, nullables]
+				_instantiations[mangled] = [decl, sub, depths, full, nullables, sig]
 		else:
+			# The backstop for whatever the readable mangled name still collapses.
+			# `generic_sig` is injective, so two instantiations that land on one name
+			# while their signatures differ are a real collision - and the comparison
+			# is the whole signature, template name included, so it also fires when
+			# the two came from *different* templates.
 			var prev: Array = _instantiations[mangled]
-			var prev_sub: Dictionary = prev[1]
-			var prev_nullable: Dictionary = prev[4] if prev.size() > 4 else {}
-			var same: bool = true
-			var cd2 = _generics[t.name]
-			for i2 in cd2.generic_params.size():
-				if i2 >= st.generic_args.size():
-					continue
-				var key: String = cd2.generic_params[i2]
-				var new_arg: GateAST._TypeRef = st.generic_args[i2]
-				if GateTypes.canonical(prev_sub.get(key, "")) != GateTypes.canonical(_subst_value(new_arg)):
-					same = false
-				if bool(prev_nullable.get(key, false)) != new_arg.nullable:
-					same = false
-			if not same and prev[0] == cd2:
+			var prev_sig: String = String(prev[5]) if prev.size() > 5 else sig
+			if prev_sig != sig:
 				diagnostics.error(
-					"two different instantiations of '%s' both mangle to '%s'"
-						% [t.name, mangled], t.line, t.col,
-					"the generated class name joins the type arguments with '_', so "
-					+ "argument names that already contain '_' can collide. Rename one "
-					+ "of the types involved.")
+					"two different instantiations both mangle to '%s': %s and %s"
+						% [mangled, prev_sig, sig], t.line, t.col,
+					"the generated class name is a readable join of the template name "
+					+ "and its type arguments, so two different instantiations can still "
+					+ "land on the same one. Rename one of the types involved.")
+
+
+## An `operator` overload declared on a generic class, registered under each
+## instantiation's own mangled name. `_collect_classes` skips a template - its `T` is
+## not a type yet - and the mangled name is the type a call site actually sees, so
+## `Holder<int>.new() == Holder<int>.new()` was never rewritten and compared
+## references: `false` where the non-generic equivalent gives `true`.
+func _index_generic_ops() -> void:
+	for mangled in _instantiations:
+		var decl = (_instantiations[mangled] as Array)[0]
+		if not (decl is GateAST._ClassDecl) or _struct_ops.has(mangled):
+			continue
+		var ops: Dictionary = {}
+		var fds: Dictionary = {}
+		for f in (decl as GateAST._ClassDecl).members:
+			if f is GateAST._FuncDecl and (f as GateAST._FuncDecl).is_operator \
+					and not ops.has((f as GateAST._FuncDecl).operator_symbol):
+				ops[(f as GateAST._FuncDecl).operator_symbol] = (f as GateAST._FuncDecl).name
+				fds[(f as GateAST._FuncDecl).operator_symbol] = f
+		if not ops.is_empty():
+			_struct_ops[mangled] = ops
+			_class_op_fds[mangled] = fds
 
 
 func _names_template_param(t: GateAST._TypeRef) -> bool:
@@ -708,7 +772,12 @@ func _is_template_param(n: String) -> bool:
 			or GateTypes.BUILTIN.has(GateTypes.canonical(n)) or ClassDB.class_exists(n):
 		return false
 	for tname in _generics:
-		if (_generics[tname] as GateAST._ClassDecl).generic_params.has(n):
+		# `_generics` holds generic *functions* as well as classes, so the cast this
+		# used to do yielded null and the property access errored - on any generic
+		# function that instantiates a generic function, a correct recursive one
+		# included. Both declaration kinds carry `generic_params`.
+		var tdecl: Object = _generics[tname]
+		if (tdecl.get("generic_params") as Array).has(n):
 			return true
 	return false
 
@@ -718,7 +787,10 @@ func _generic_name(t: GateAST._TypeRef) -> String:
 	if _generic_renames.has(base):
 		return _generic_renames[base]
 	var n: String = base
-	while _local_types.has(n) or _bound_names.has(n):
+	# A name handed out earlier counts as taken. The loop stepped around the user's own
+	# declarations but never recorded its own answer, so with a user `class __Box_int`
+	# present, `Box<T>` and `_Box<T>` were both renamed to `___Box_int`.
+	while _local_types.has(n) or _bound_names.has(n) or _generic_renames.values().has(n):
 		n = "_" + n
 	_generic_renames[base] = n
 	return n
@@ -1065,10 +1137,17 @@ static func _names_elem(t: GateAST._TypeRef, elem: String) -> bool:
 
 func _warn_packed(mapped: String, line: int, col: int) -> void:
 	_warned_packed = true
+	var ints: bool = mapped.contains("Int32")
+	var loss: String = "an element past that range saturates: `1e300` reads back as `inf`"
+	if ints:
+		loss = ("an element past that range wraps: `3000000000` reads back as "
+			+ "`-1294967296`, and `1 << 40` as `0`")
 	diagnostics.warn(
 		"stored as %s, which holds 32-bit values" % mapped, line, col,
-		"GDScript's int and float are 64-bit, so a value past 2^31, or `1e300`, does not "
-		+ "read back. Write `i64` / `f64` to keep the full width. Reported once per file.")
+		"GDScript's %s is 64-bit, so %s. Write `%s` to keep the full width (%s). "
+			% ["int" if ints else "float", loss, "i64" if ints else "f64",
+				"PackedInt64Array" if ints else "PackedFloat64Array"]
+		+ "Reported once per file.")
 
 
 func _map_type_core(t: GateAST._TypeRef, packed_hint: bool) -> String:
@@ -1091,6 +1170,8 @@ func _map_type_core(t: GateAST._TypeRef, packed_hint: bool) -> String:
 		return _map_type(concrete, packed_hint)
 	if not t.generic_args.is_empty() and _extern_generics.has(t.name):
 		var ga: String = _extern_generic_alias(t.name)
+		if ga == "":
+			return _arrayed(_generic_name(_substituted(t)), t.array_depth)
 		return _arrayed("%s.%s" % [ga, _generic_name(_substituted(t))], t.array_depth)
 	if not t.generic_args.is_empty() and _generics.has(t.name):
 		return _arrayed(_generic_name(_substituted(t)), t.array_depth)
@@ -1243,6 +1324,15 @@ func _default_for(t: GateAST._TypeRef, packed_hint: bool) -> String:
 	var shaped: GateAST._TypeRef = _param_shape(t)
 	if shaped != null:
 		t = shaped
+	# `Box<int[]>` binds T to an *array*. `_map_type` folds that depth in and emits
+	# `Array[int]`, but every test below reads the depth written at the use site, which
+	# is 0 for a plain `T` field, so the default came out `null`.
+	if t != null and t.array_depth == 0 and not t.nullable and _subst.has(t.name) \
+			and String(_subst[t.name]) != t.name and int(_subst_depth.get(t.name, 0)) > 0:
+		var arrayed: GateAST._TypeRef = GateAST._TypeRef.new()
+		arrayed.name = String(_subst[t.name])
+		arrayed.array_depth = int(_subst_depth[t.name])
+		return _default_for(arrayed, packed_hint)
 	if t != null and not t.nullable and t.array_depth == 0 and (_enum_names.has(t.name)
 			or _enum_names.has(t.name.get_slice(".", t.name.get_slice_count(".") - 1))
 			or (_is_nullable_enum_type(t.name) and _bare_default_is_enum(t.name))):
@@ -1298,6 +1388,76 @@ const PREC_ATOM := 100
 const PREC_TERNARY := 0
 
 
+const CHAIN_OPS := {"<": true, "<=": true, ">": true, ">=": true}
+
+
+func _not_bool(e) -> bool:
+	if e is GateAST._Literal:
+		var raw: String = (e as GateAST._Literal).raw
+		return raw != "true" and raw != "false" and raw != "null"
+	var t: String = _static_type_of(e)
+	if t == "":
+		t = _declared_type_of(e)
+	return t != "" and t != "bool"
+
+
+func _chain_of(b: GateAST._Binary) -> Array:
+	if not CHAIN_OPS.has(b.op):
+		return []
+	var operands: Array = [b.right]
+	var ops: Array = [b.op]
+	var node = b.left
+	while node is GateAST._Binary and CHAIN_OPS.has((node as GateAST._Binary).op):
+		var inner: GateAST._Binary = node
+		operands.push_front(inner.right)
+		ops.push_front(inner.op)
+		node = inner.left
+	if ops.size() < 2:
+		return []
+	operands.push_front(node)
+	for i in range(2, operands.size()):
+		if not _not_bool(operands[i]):
+			return []
+	for o in operands:
+		var sops: Dictionary = _ops_of(_static_type_of(o))
+		for op in ops:
+			if sops.has(op):
+				return []
+	if _no_hoist_ctx() != "":
+		return []
+	return [operands, ops]
+
+
+func _chain_overload_block(b: GateAST._Binary) -> Dictionary:
+	if not CHAIN_OPS.has(b.op):
+		return {}
+	var operands: Array = [b.right]
+	var ops: Array = [b.op]
+	var node = b.left
+	while node is GateAST._Binary and CHAIN_OPS.has((node as GateAST._Binary).op):
+		var inner: GateAST._Binary = node
+		operands.push_front(inner.right)
+		ops.push_front(inner.op)
+		node = inner.left
+	if ops.size() < 2:
+		return {}
+	operands.push_front(node)
+	for i in range(2, operands.size()):
+		if not _not_bool(operands[i]):
+			return {}
+	var head: String = _static_type_of(operands[0])
+	if (_ops_of(head) as Dictionary).has(ops[0]) \
+			and _struct_op_type(head, String(ops[0])) != "bool":
+		return {}
+	for o in operands:
+		var ot: String = _static_type_of(o)
+		var sops: Dictionary = _ops_of(ot)
+		for op in ops:
+			if sops.has(op):
+				return {"type": ot, "op": String(op), "right": _static_type_of(operands[2])}
+	return {}
+
+
 func _prec_of(e) -> int:
 	if e is GateAST._Ident and _rename_prec.has((e as GateAST._Ident).name) \
 			and _ident_renames.has((e as GateAST._Ident).name):
@@ -1310,6 +1470,8 @@ func _prec_of(e) -> int:
 			return PREC_NOT
 		if (e as GateAST._Binary).op == "not in":
 			return PREC_NOT   # printed as `not (a in b)`
+		if not _chain_of(e).is_empty():
+			return int(PREC["and"])   # printed as `a < b and b < c`
 		return PREC.get((e as GateAST._Binary).op, PREC_ATOM)
 	if e is GateAST._Unary:
 		return PREC_NOT if (e as GateAST._Unary).op == "not" else PREC_UNARY
@@ -1454,7 +1616,7 @@ func _eq_struct(b: GateAST._Binary) -> String:
 
 
 func _is_lowers_to_call(ie: GateAST._IsExpr) -> bool:
-	var tname: String = ie.type.name
+	var tname: String = _iface_unqualified(ie.type.name)
 	if not _is_known_native(tname) and _looks_like_interface(tname):
 		return true
 	if ie.type.nullable:
@@ -1737,6 +1899,13 @@ func _looks_like_interface(name: String) -> bool:
 	return _interface_names.has(name)
 
 
+func _iface_unqualified(name: String) -> String:
+	if not name.contains("."):
+		return name
+	var last: String = name.substr(name.rfind(".") + 1)
+	return last if _interface_names.has(last) and not _is_known_native(last) else name
+
+
 func _is_known_native(name: String) -> bool:
 	return GateTypes.BUILTIN.has(GateTypes.canonical(name))
 
@@ -1747,7 +1916,9 @@ func set_erased_types(names: Array) -> void:
 
 
 func _is_erased_type(name: String) -> bool:
-	return _erased_types.has(name)
+	if _erased_types.has(name):
+		return true
+	return name.contains(".") and _erased_types.has(name.substr(name.rfind(".") + 1))
 
 
 func set_overloads(map: Dictionary) -> void:

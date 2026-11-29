@@ -103,6 +103,20 @@ class _Registry extends RefCounted:
 				_member_sigs(parts, cd.members)
 				if trait_text.has(n):
 					parts.append(" t:" + String(trait_text[n]))
+		var enames: Array = enums.keys()
+		enames.sort()
+		for en in enames:
+			var ed: GateAST._EnumDecl = enums[en]
+			parts.append("enum|%s|%s|%s" % [en, origin.get(en, ""), top_level.has(en)])
+			for ki in ed.keys.size():
+				parts.append(" k:%s@%d" % [String(ed.keys[ki]),
+					int(ed.key_lines[ki]) if ki < ed.key_lines.size() else 0])
+		var alnames: Array = alias_decls.keys()
+		alnames.sort()
+		for aln in alnames:
+			var ald: GateAST._TypeAliasDecl = alias_decls[aln]
+			parts.append("alias|%s|%s|%s" % [aln, origin.get(aln, ""),
+				ald.target.describe() if ald.target != null else ""])
 		var gnames: Array = gd_class_names.keys()
 		gnames.sort()
 		for gn in gnames:
@@ -198,7 +212,11 @@ const SYNTHESISED := ["_ready", "_validate_property"]
 var registry: _Registry = _Registry.new()
 
 
-func index(root: String = "res://") -> _Registry:
+## `defines` is the `@if` symbol table every file in this index is resolved against. It
+## has to be the same one the compiler will use: an export recompiles against the
+## preset's own table, so an export's index has to be built with that table and not with
+## the editor's.
+func index(root: String = "res://", defines = null) -> _Registry:
 	registry = _Registry.new()
 	_file_names = {}
 	_generic_use_paths = []
@@ -206,6 +224,7 @@ func index(root: String = "res://") -> _Registry:
 	var generics: Dictionary = {}
 	var aliases: Dictionary = {}
 	var generic_funcs: Dictionary = {}
+	var syms: Dictionary = defines if defines is Dictionary else GateDefines.table()
 	for path in find_gate_files(root):
 		var f: FileAccess = FileAccess.open(path, FileAccess.READ)
 		if f == null:
@@ -216,12 +235,14 @@ func index(root: String = "res://") -> _Registry:
 			continue   # the builder reports it
 		var diags: GateDiagnostics = GateDiagnostics.new()
 		diags.file = path
+		var blanked: Dictionary = {}
+		src = _preprocessed(src, syms, blanked)
 		var sum: String = src.md5_text()
 		var kept: Array = _lexed(path, src, sum, diags)
 		generics.merge(kept[3])
 		generic_funcs.merge(kept[6] if kept.size() > 6 else {})
 		aliases.merge(kept[4])
-		lexed.append([path, src, kept[1], diags, sum, kept[5]])
+		lexed.append([path, src, kept[1], diags, sum, kept[5], blanked])
 	var names_key: String = "%s|%s" % [",".join(PackedStringArray(_sorted_keys(generics))),
 		",".join(PackedStringArray(_sorted_keys(aliases)))]
 	var shorthand: Dictionary = _shadowing_classes()
@@ -232,12 +253,29 @@ func index(root: String = "res://") -> _Registry:
 		var parsed: Array = _parsed_memo.get(entry[0], [])
 		if parsed.is_empty() or String(parsed[0]) != key:
 			GateTypes.shadow_declared(entry[2])
-		_index_file(entry[0], entry[1], entry[2], entry[3], generics, aliases, key, generic_funcs)
+		_index_file(entry[0], entry[1], entry[2], entry[3], generics, aliases, key, generic_funcs,
+			entry[6])
 	GateTypes.shadowed.clear()
 	_resolve_aliases()
 	_index_gd_bases()
 	_index_gd_class_names(root)
 	return registry
+
+
+## The file as the compiler will read it. `GateCompiler.compile()` resolves `@if` before
+## the lexer sees a byte, so an index built from the raw text disagrees with it about
+## every declaration a directive touches: the declaring file saw the preprocessed shape
+## of a struct and every other file saw the raw one, so one `Pair(7, 8)` emitted
+## `Vector2i` and another `Vector3i` in the same build. Diagnostics go nowhere here - the
+## compile of each file reports its own, against the file the user is looking at.
+##
+## Preprocessing before the md5 is taken is also what keeps `_lexed_memo` and
+## `_parsed_memo` honest: the key is the text that was actually parsed, so flipping a
+## define moves it and a stale parse cannot survive the change.
+static func _preprocessed(src: String, defines: Dictionary, blanked: Dictionary) -> String:
+	if not GatePreprocess.has_directive(src):
+		return src
+	return GatePreprocess.run(src, GateDiagnostics.new(), defines, blanked)
 
 
 func _index_gd_bases() -> void:
@@ -358,6 +396,7 @@ static var _warm_at: int = 0
 static var _warm_generics: Dictionary = {}
 static var _warm_generic_funcs: Dictionary = {}
 static var _warm_aliases: Dictionary = {}
+static var _warm_defines: Dictionary = {}
 
 
 static func warm_step(root: String, budget_usec: int) -> bool:
@@ -368,6 +407,7 @@ static func warm_step(root: String, budget_usec: int) -> bool:
 		_warm_generics = {}
 		_warm_generic_funcs = {}
 		_warm_aliases = {}
+		_warm_defines = GateDefines.table()
 		_warm_stage = 1
 	while _warm_stage < 3 and Time.get_ticks_usec() < until:
 		if _warm_at >= _warm_files.size():
@@ -379,6 +419,10 @@ static func warm_step(root: String, budget_usec: int) -> bool:
 		if not FileAccess.file_exists(path) or not is_utf8(path):
 			continue
 		var src: String = FileAccess.get_file_as_string(path)
+		# The same text `index()` will key its own memo on, or the entry this warms is
+		# one `index()` can never hit.
+		var blanked: Dictionary = {}
+		src = _preprocessed(src, _warm_defines, blanked)
 		var sum: String = src.md5_text()
 		var kept: Array = _lexed(path, src, sum, GateDiagnostics.new())
 		if _warm_stage == 1:
@@ -396,6 +440,7 @@ static func warm_step(root: String, budget_usec: int) -> bool:
 			parser.known_generics = _warm_generics
 			parser.known_generic_funcs = _warm_generic_funcs
 			parser.known_aliases = _warm_aliases
+			parser.blanked_lines = blanked
 			_parsed_memo[path] = [key, parser.parse(kept[1], src, GateDiagnostics.new())]
 		GateTypes.shadowed.clear()
 	return _warm_stage >= 3
@@ -520,7 +565,7 @@ func _resolve_aliases() -> void:
 
 func _index_file(path: String, src: String, tokens: Array, diags: GateDiagnostics,
 		generics: Dictionary, aliases: Dictionary, key: String = "",
-		generic_funcs: Dictionary = {}) -> void:
+		generic_funcs: Dictionary = {}, blanked: Dictionary = {}) -> void:
 	var mod: GateAST._Module = null
 	var kept: Array = _parsed_memo.get(path, [])
 	if key != "" and not kept.is_empty() and String(kept[0]) == key:
@@ -530,6 +575,7 @@ func _index_file(path: String, src: String, tokens: Array, diags: GateDiagnostic
 		parser.known_generics = generics
 		parser.known_generic_funcs = generic_funcs
 		parser.known_aliases = aliases
+		parser.blanked_lines = blanked
 		mod = parser.parse(tokens, src, diags)
 		if key != "":
 			_parsed_memo[path] = [key, mod]
@@ -611,6 +657,64 @@ func _index_file(path: String, src: String, tokens: Array, diags: GateDiagnostic
 	for gu in mod.generic_uses:
 		registry.generic_uses.append(gu)
 		_generic_use_paths.append(path)
+	var declared: Array = []
+	_declared_generic_uses(mod.members, {}, declared)
+	_type_generic_uses(mod.extends_type, {}, declared)
+	for du in declared:
+		registry.generic_uses.append(du)
+		_generic_use_paths.append(path)
+
+
+## Every generic named in a declaration: a field or parameter type, a return type, an
+## `extends` clause. The parser records only the value and test positions.
+func _declared_generic_uses(members: Array, params: Dictionary, out: Array) -> void:
+	for m in members:
+		if m is GateAST._ClassDecl:
+			var cd: GateAST._ClassDecl = m
+			var inner: Dictionary = params.duplicate()
+			for gp in cd.generic_params:
+				inner[gp] = true
+			_type_generic_uses(cd.extends_type, inner, out)
+			_declared_generic_uses(cd.members, inner, out)
+		elif m is GateAST._FuncDecl:
+			var fd: GateAST._FuncDecl = m
+			var finner: Dictionary = params.duplicate()
+			for gp2 in fd.generic_params:
+				finner[gp2] = true
+			for p in fd.params:
+				_type_generic_uses((p as GateAST._Param).type, finner, out)
+			_type_generic_uses(fd.return_type, finner, out)
+		elif m is GateAST._VarDecl:
+			_type_generic_uses((m as GateAST._VarDecl).type, params, out)
+
+
+## A type reference and everything nested in it. Arguments still naming a generic
+## parameter in scope are no instantiation.
+func _type_generic_uses(t: GateAST._TypeRef, params: Dictionary, out: Array) -> void:
+	if t == null:
+		return
+	for a in t.generic_args:
+		_type_generic_uses(a, params, out)
+	_type_generic_uses(t.dict_key, params, out)
+	_type_generic_uses(t.dict_value, params, out)
+	_type_generic_uses(t.set_elem, params, out)
+	_type_generic_uses(t.callable_return, params, out)
+	for u in t.union_members:
+		_type_generic_uses(u, params, out)
+	for cp in t.callable_params:
+		_type_generic_uses(cp, params, out)
+	if t.generic_args.is_empty() or _names_param(t, params):
+		return
+	out.append(GateChecker.copy_type(t))
+
+
+func _names_param(t: GateAST._TypeRef, params: Dictionary) -> bool:
+	if params.has(t.name):
+		return true
+	for a in t.generic_args:
+		if _names_param(a, params):
+			return true
+	return false
 
 
 func _collect(members: Array, path: String) -> void:

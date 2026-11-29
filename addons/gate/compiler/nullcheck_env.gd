@@ -10,6 +10,8 @@ var diagnostics: GateDiagnostics
 var infer: GateInfer
 
 var _env: Dictionary = {}
+var _loop_depth: int = 0
+var _killed_by: Dictionary = {}  ## path -> the call that dropped its guard
 var _narrowed: Dictionary = {}
 var _fresh: Dictionary = {}
 var _inferred: Dictionary = {}
@@ -534,6 +536,32 @@ func _type_of_path(path: String, depth: int = 0) -> GateAST._TypeRef:
 	return infer.field_type(bt.name, path.substr(cut + 1))
 
 
+func _computed_path(path: String) -> bool:
+	if infer.accessor_fields.is_empty() or path == "":
+		return false
+	var seps: PackedInt32Array = _path_seps(path)
+	if seps.is_empty():
+		return not _local_names.has(path) and _has_getter(_cls, path)
+	for i in seps.size():
+		if path[seps[i]] != ".":
+			continue
+		var end: int = seps[i + 1] if i + 1 < seps.size() else path.length()
+		var f: String = path.substr(seps[i] + 1, end - seps[i] - 1)
+		var holder: GateAST._TypeRef = _type_of_path(path.substr(0, seps[i]))
+		if holder == null or holder.array_depth > 0 or holder.is_dict():
+			continue
+		if _has_getter(holder.name, f):
+			return true
+	return false
+
+
+func _has_getter(cls: String, f: String) -> bool:
+	if cls == "" or f == "":
+		return false
+	var acc = infer._lookup(infer.accessor_fields, cls, f)
+	return acc is Dictionary and bool((acc as Dictionary).get("get", false))
+
+
 ## Whether two paths may name the same object. `b` is "" for an object reached
 ## through a call.
 func _may_alias(x: String, xt: GateAST._TypeRef, b: String, bt: GateAST._TypeRef,
@@ -607,6 +635,18 @@ func _join(a: Dictionary, b: Dictionary) -> Dictionary:
 		var sa: int = a.get(k, _S.MAYBE)
 		var sb: int = b.get(k, _S.MAYBE)
 		out[k] = sa if sa == sb else _S.MAYBE
+	return out
+
+
+func _join_killed(a: Dictionary, b: Dictionary) -> Dictionary:
+	var out: Dictionary = {}
+	for k in a:
+		if not b.has(k):
+			continue
+		var x: Dictionary = a[k]
+		var y: Dictionary = b[k]
+		if x["line"] == y["line"] and x["what"] == y["what"]:
+			out[k] = x
 	return out
 
 

@@ -72,6 +72,10 @@ static func is_editor_only(path: String) -> bool:
 ## namespaces, generics) still need to resolve during the recompile below.
 var _export_registry = null
 
+## Whether this preset's symbols move any declaration's shape. A file holding no directive
+## of its own still compiles differently when one it uses was shaped by one.
+var _export_shapes_moved: bool = false
+
 ## Every `.gd` this export swapped, with the sibling backup path holding its
 ## original text - `_export_end()` restores from there and deletes it. Kept as
 ## a real file, not just memory, so a crash between the swap and `_export_end()`
@@ -212,12 +216,15 @@ func _recompile_for_export(path: String, gate_path: String, features: PackedStri
 		return
 	var src: String = f.get_as_text()
 	f.close()
-	if not GatePreprocess.has_directive(src):
-		return
+	var defines: Dictionary = GateDefines.table_for_export(features)
 	if _export_registry == null:
 		var project: GateProject = GateProject.new()
-		_export_registry = project.index("res://")
-	var defines: Dictionary = GateDefines.table_for_export(features)
+		_export_registry = project.index("res://", defines)
+		var editor_project: GateProject = GateProject.new()
+		_export_shapes_moved = (editor_project.index("res://").signature()
+			!= _export_registry.signature())
+	if not GatePreprocess.has_directive(src) and not _export_shapes_moved:
+		return
 	var compiler: GateCompiler = GateCompiler.new()
 	var res: GateCompiler._Result = compiler.compile(src, gate_path, _export_registry, defines)
 	if not res.ok:

@@ -64,9 +64,13 @@ static func find(code: String, symbol: String, path: String) -> Dictionary:
 	var module: GateAST._Module = _Index.module_for(text, path, reg)
 
 	var qualifier: String = ""
+	# How many arguments the symbol is being called with, which is what tells one
+	# arity overload from another. -1 where it is not a call.
+	var arity: int = -1
 	if at >= 0:
-		qualifier = _qualifier(text.split("\n")[line] if line < text.count("\n") + 1 else "",
-			column, symbol)
+		var row: String = text.split("\n")[line] if line < text.count("\n") + 1 else ""
+		qualifier = _qualifier(row, column, symbol)
+		arity = _call_arity(row, column, symbol)
 
 	var scope: Dictionary = {}
 	var owner: GateAST._ClassDecl = null
@@ -75,7 +79,7 @@ static func find(code: String, symbol: String, path: String) -> Dictionary:
 		_scope(module.members, line + 1, scope)
 
 	if qualifier != "":
-		var qualified: Dictionary = _qualified(qualifier, symbol, scope, module, reg)
+		var qualified: Dictionary = _qualified(qualifier, symbol, scope, module, reg, arity)
 		if not qualified.is_empty():
 			return _location(qualified["path"], qualified["line"], path)
 		# `X.y` where X is known and y is not: answering with whatever else `y`
@@ -87,7 +91,7 @@ static func find(code: String, symbol: String, path: String) -> Dictionary:
 		if not chain.is_empty() and String(chain[0]) != "self":
 			var through: String = _Complete._resolve_chain(chain, module, reg, line + 1)
 			if through != "":
-				var reached: Dictionary = _in_any_type(through, symbol, reg)
+				var reached: Dictionary = _in_any_type(through, symbol, reg, 0, arity)
 				if reached.is_empty():
 					return NOT_FOUND
 				return _location(reached["path"], reached["line"], path)
@@ -98,18 +102,24 @@ static func find(code: String, symbol: String, path: String) -> Dictionary:
 	var members: Array = module.members if module != null else []
 	if owner != null:
 		members = owner.members
-	var here: int = _member_line(members, symbol)
+	var here: int = _member_line(members, symbol, arity)
 	if here > 0:
 		return _location(path, here, path)
+	# A trait's members belong to the class using it, so they come before the file
+	# around that class and before anything it extends.
 	if owner != null:
-		var outer: int = _member_line(module.members, symbol)
+		var mixed: Dictionary = _in_traits(owner, symbol, reg, arity)
+		if not mixed.is_empty():
+			return _location(String(mixed["path"]), int(mixed["line"]), path)
+		var outer: int = _member_line(module.members, symbol, arity)
 		if outer > 0:
 			return _location(path, outer, path)
 
 	var own_class: String = module.class_name_decl if module != null else ""
 	if module != null:
 		var from: String = own_class if own_class != "" else _Complete.THIS_FILE
-		var inherited: Dictionary = _in_any_type(_Complete._base_of(from, reg, module), symbol, reg)
+		var inherited: Dictionary = _in_any_type(_Complete._base_of(from, reg, module),
+			symbol, reg, 0, arity)
 		if not inherited.is_empty():
 			return _location(inherited["path"], inherited["line"], path)
 
@@ -180,6 +190,53 @@ static func _through_symbol(line: String, column: int, symbol: String) -> String
 	if line.substr(start, symbol.length()) != symbol:
 		return ""
 	return line.substr(0, start + symbol.length())
+
+
+## How many arguments the call written immediately after the symbol passes, or -1
+## where the symbol is not followed by a call, or where the call does not close on
+## its own line and the count would be a guess.
+##
+## This is the only thing that tells `go(a)` from `go(a, b)` at a use site. Without
+## it both Ctrl-click and hover answer whichever was declared first, which is wrong
+## half the time by construction.
+static func _call_arity(line: String, column: int, symbol: String) -> int:
+	var start: int = mini(column, line.length())
+	while start > 0 and _is_word(line[start - 1]):
+		start -= 1
+	if line.substr(start, symbol.length()) != symbol:
+		return -1
+	var open: int = start + symbol.length()
+	while open < line.length() and line[open] == " ":
+		open += 1
+	if open >= line.length() or line[open] != "(":
+		return -1
+	var depth: int = 0
+	var quote: String = ""
+	var count: int = 1
+	var empty: bool = true
+	var i: int = open
+	while i < line.length():
+		var character: String = line[i]
+		if quote != "":
+			if character == "\\":
+				i += 2
+				continue
+			if character == quote:
+				quote = ""
+		elif character == "\"" or character == "'":
+			quote = character
+		elif character == "(" or character == "[" or character == "{":
+			depth += 1
+		elif character == ")" or character == "]" or character == "}":
+			depth -= 1
+			if depth <= 0:
+				return 0 if empty else count
+		elif character == "," and depth == 1:
+			count += 1
+		if depth == 1 and i > open and character != " ":
+			empty = false
+		i += 1
+	return -1
 
 
 static func _is_word(character: String) -> bool:
@@ -269,7 +326,15 @@ static func _enclosing_class(members: Array, line: int) -> GateAST._ClassDecl:
 
 
 ## The line a member with this name is declared on, or 0.
-static func _member_line(members: Array, name: String) -> int:
+##
+## `arity` picks between arity overloads: the one that can be called with that many
+## arguments. -1 is "not a call", and then the first declaration is the answer, as
+## it has always been.
+static func _member_line(members: Array, name: String, arity: int = -1) -> int:
+	if arity >= 0:
+		var fitted: int = _overload_line(members, name, arity)
+		if fitted > 0:
+			return fitted
 	for member in members:
 		var found: int = 0
 		if member is GateAST._FuncDecl and (member as GateAST._FuncDecl).name == name:
@@ -287,10 +352,58 @@ static func _member_line(members: Array, name: String) -> int:
 		elif member is GateAST._TypeAliasDecl and (member as GateAST._TypeAliasDecl).name == name:
 			found = (member as GateAST._TypeAliasDecl).line
 		elif member is GateAST._AnnotatedStmt:
-			found = _member_line([(member as GateAST._AnnotatedStmt).stmt], name)
+			found = _member_line([(member as GateAST._AnnotatedStmt).stmt], name, arity)
 		if found > 0:
 			return found
 	return 0
+
+
+## The line the arity overload of `name` taking `arity` arguments is declared on,
+## or 0.
+static func _overload_line(members: Array, name: String, arity: int) -> int:
+	for member in members:
+		var node: Variant = member
+		if node is GateAST._AnnotatedStmt:
+			node = (node as GateAST._AnnotatedStmt).stmt
+		if not (node is GateAST._FuncDecl):
+			continue
+		var decl: GateAST._FuncDecl = node
+		if decl.name == name and _takes(decl, arity):
+			return decl.line
+	return 0
+
+
+## Whether a declaration can be called with `arity` arguments: every parameter
+## without a default is given, no more are passed than there are parameters, and a
+## rest parameter takes any number past the ones before it.
+static func _takes(decl: GateAST._FuncDecl, arity: int) -> bool:
+	var required: int = 0
+	var rest: bool = false
+	for item in decl.params:
+		var parameter: GateAST._Param = item
+		if parameter.is_rest:
+			rest = true
+			continue
+		if parameter.default == null:
+			required += 1
+	if arity < required:
+		return false
+	return rest or arity <= decl.params.size()
+
+
+## A member a declaration takes from a trait, as {path, line} in the trait's own
+## file, or {}. The registry holds a trait as it was written, so the editor has to
+## apply it the way the checker does.
+static func _in_traits(declared: GateAST._ClassDecl, symbol: String, reg: RefCounted,
+		arity: int = -1) -> Dictionary:
+	for pair in _Complete._traits_of(declared, reg):
+		var where: String = String(reg.origin.get(String(pair[0]), ""))
+		if where == "":
+			continue
+		var line: int = _member_line((pair[1] as GateAST._ClassDecl).members, symbol, arity)
+		if line > 0:
+			return {"path": where, "line": line}
+	return {}
 
 
 # ───────────────────────── the project ─────────────────────────
@@ -350,13 +463,13 @@ static func _global_class_path(name: String) -> String:
 
 ## `X.member`, where X names a type or a variable of a known type.
 static func _qualified(qualifier: String, symbol: String, scope: Dictionary,
-		module: GateAST._Module, reg: RefCounted) -> Dictionary:
+		module: GateAST._Module, reg: RefCounted, arity: int = -1) -> Dictionary:
 	var type_name: String = qualifier
 	if _type_named(qualifier, reg) == null and _script_class(qualifier, reg) == null:
 		type_name = _declared_type(qualifier, scope, module, reg)
 	if type_name == "":
 		return {}
-	return _in_type(type_name, symbol, reg)
+	return _in_type(type_name, symbol, reg, arity)
 
 
 ## The type a local, parameter or field was declared with, by name.
@@ -397,22 +510,23 @@ static func _declared_type_in(members: Array, name: String, line: int) -> GateAS
 	return null
 
 
-static func _in_type(type_name: String, symbol: String, reg: RefCounted) -> Dictionary:
-	return _in_any_type(type_name, symbol, reg)
+static func _in_type(type_name: String, symbol: String, reg: RefCounted,
+		arity: int = -1) -> Dictionary:
+	return _in_any_type(type_name, symbol, reg, 0, arity)
 
 
 static func _in_any_type(type_name: String, symbol: String, reg: RefCounted,
-		depth: int = 0) -> Dictionary:
+		depth: int = 0, arity: int = -1) -> Dictionary:
 	if type_name == "" or depth > _Complete.MAX_CHAIN * 4:
 		return {}
 	if type_name.begins_with("res://"):
 		var file: GateAST._Module = _Autoload.module(type_name, reg)
 		if file == null:
 			return {}
-		var here: int = _member_line(file.members, symbol)
+		var here: int = _member_line(file.members, symbol, arity)
 		if here > 0:
 			return {"path": type_name, "line": here}
-		return _in_any_type(_Complete._base_of(type_name, reg), symbol, reg, depth + 1)
+		return _in_any_type(_Complete._base_of(type_name, reg), symbol, reg, depth + 1, arity)
 	var declared: GateAST._ClassDecl = _type_named(type_name, reg)
 	var where: String = String(reg.origin.get(type_name, ""))
 	if declared == null:
@@ -422,12 +536,15 @@ static func _in_any_type(type_name: String, symbol: String, reg: RefCounted,
 		var script: String = _global_class_path(type_name)
 		if script == "" or not script.get_extension().to_lower() == "gd":
 			return {}
-		return _in_any_type(_Complete._script_type(script, reg), symbol, reg, depth + 1)
+		return _in_any_type(_Complete._script_type(script, reg), symbol, reg, depth + 1, arity)
 	if where != "":
-		var line: int = _member_line(declared.members, symbol)
+		var line: int = _member_line(declared.members, symbol, arity)
 		if line > 0:
 			return {"path": where, "line": line}
-	return _in_any_type(_Complete._base_of(type_name, reg), symbol, reg, depth + 1)
+	var mixed: Dictionary = _in_traits(declared, symbol, reg, arity)
+	if not mixed.is_empty():
+		return mixed
+	return _in_any_type(_Complete._base_of(type_name, reg), symbol, reg, depth + 1, arity)
 
 
 static func _in_bases(type_name: String, symbol: String, reg: RefCounted) -> Dictionary:

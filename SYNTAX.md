@@ -78,10 +78,11 @@ a class or a top-level `enum` may also be named through its file's `class_name`,
 GDScript - `RcLib.Damage` - and means the same thing either way. Interfaces, traits and
 generics take the direct name only.
 
-The project index is flat, so a struct, class, interface, trait, generic or namespace
-declared at the top level of two files is ambiguous the moment a third file names it, and
-that is a compile error naming all three. Rename one, or move it inside a class or a
-namespace. A `class_name` declared by two files is an error on its own, because Godot
+The project index is flat, so a struct, interface, trait, generic or namespace declared at
+the top level of two files is ambiguous on its own, with no third file involved and no
+reference to it anywhere: one of the two is a compile error naming both files, and says
+which of them every other file gets. Rename one, or move it inside a class or a namespace.
+A `class_name` declared by two files is an error on its own, because Godot
 registers one of them and the other will not load. A top-level `enum` of the same bare name
 in two files is not an error by itself - two files each writing `enum State` is ordinary -
 but a bare, unqualified reference to it from a third file is: rename one, or qualify the
@@ -102,7 +103,8 @@ float speed             # var speed: float = 0.0
 str label = "player"    # var label: String = "player"
 ```
 
-Without an initialiser the declaration takes the type's default value. Names of the same
+Without an initialiser the declaration takes the type's default value. A union is the one
+type that may not have one - see [Unions and tuples](#unions-and-tuples). Names of the same
 type can share a line, `int a, b`, and the line's annotations and modifiers apply to every
 name. A value after several names, `int a, b = 3`, is an error, since only one of them
 would get it. Parameters keep GDScript's own form, `name: Type`; the type-first spelling
@@ -176,9 +178,14 @@ inner arrays in a struct or a class, or leave the type off.
 ### Numeric width
 
 A packed `int` or `float` array, whether from `@packed` or the inner level of a nested
-collection, is a `PackedInt32Array` or `PackedFloat32Array`, which store 32-bit values.
-GDScript's own `int` and `float` are 64-bit, so this is a narrowing, and GATE warns once per
-file when it applies.
+collection, is a `PackedInt32Array` or `PackedFloat32Array`, which store 32-bit values. A
+struct that lowers to a `Vector2/3/4` narrows the same way, since a Vector's components are
+32-bit too. GDScript's own `int` and `float` are 64-bit, so either is a narrowing, and GATE
+warns once per file when one applies.
+
+What a value past the width does depends on the type. A `float` saturates: `struct P: float
+x, y` then `P(1e300, 2.0).x` reads back `inf`. An `int` wraps rather than saturating -
+`3000000000` reads back as `-1294967296`.
 
 Use `i64` or `f64` to keep the full width. The packed array is then a `PackedInt64Array` or
 `PackedFloat64Array`, and a struct using them lowers to a class rather than a Vector.
@@ -219,6 +226,11 @@ surprise.
 An indented line must belong to a block. One that opens nothing, in a class body, is an error
 rather than raw text in the output.
 
+Blocks nest 47 deep. That is GATE's limit and not GDScript's - Godot's own parser takes 48,
+and 100 - and it is there because the parser is recursive descent written in GDScript, which
+stops at 1024 calls. A file that nests deeper is refused with one error naming the block that
+passes the cap. Extract the inner blocks into functions.
+
 A file indents with one character, as in Godot. The first indented line of code decides
 whether it is tabs or spaces; blank lines, comment lines, the inside of a string and lines
 inside brackets or after a `\` do not count. A later line indented with the other character
@@ -256,9 +268,9 @@ indentation. A blank line between the comment and the declaration is kept if you
 one, and never added if you did not. A comment written on the end of a line of code is
 put back on that line, with the spacing you gave it.
 
-A comment written **inside** an array literal, a dictionary literal or an `enum` body is
-carried too, and the construct takes its one-per-line form so that each comment has a
-line of its own:
+A comment written **inside** an array literal, a dictionary literal, an `enum` body or a
+call's argument list is carried too, and the construct takes its one-per-line form so that
+each comment has a line of its own:
 
 ```gdscript
 enum Blend {
@@ -342,10 +354,18 @@ value that widens to exactly one member - `int` to `float`, `String` to `StringN
 parameter, a return - only if every member fits.
 
 An operator is allowed only if every member supports it. A member access or method call is
-allowed when every member has it and GATE emits it the same way on each; a field of a struct
-that lowers to a Vector, a `priv` member or an overloaded method needs narrowing first, with
+allowed when every member has it and GATE emits it the same way on each, which means a union
+of classes, your own or the engine's. A union holding a built-in type, an array, a dictionary
+or another union always needs narrowing first, even where every member does have the member:
+`<str | sname>` has `.length()` on both and is still refused. A field of a struct that lowers
+to a Vector, a `priv` member or an overloaded method needs narrowing as well. Narrow with
 `is` or a `match` pattern. Iterating or indexing a union also needs narrowing, unless every
 member has the same element type.
+
+A union declared with no initialiser takes the default of its **first** member, so that
+member must have one: `<int | str> u` is fine, `<Item | int> u` is an error naming `Item`.
+Put a type that has a default first, give the declaration a value, or declare it
+`<Item | int>?`.
 
 A tuple is a fixed-length array with a type per slot. Its length and element types are
 checked, a read or write at a constant index has that slot's type, and methods that change
@@ -488,7 +508,9 @@ var b = a                # a copy, not an alias
 ```
 
 A struct of two to four same-typed `int` or `float` fields lowers to `Vector2/3/4` and
-copies for free. Anything else - more fields, mixed types, a method - lowers to a generated
+copies with no allocation. The price is the Vector's 32-bit components: the fields narrow,
+and GATE warns once per file - see [Numeric width](#numeric-width). Anything else - more
+fields, mixed types, a method, a constant or a static member - lowers to a generated
 class, and GATE inserts a copy wherever the value is bound to a new location: assignment,
 `return`, loop variables, and stores into an array or dictionary. A struct parameter copies
 on entry, so a function reached through a signal, `map` or `bind` gets its own copy too, and
@@ -537,10 +559,13 @@ struct Vec3f:
 @soa Particle[] swarm       # swarm_x, swarm_y, swarm_vx, swarm_vy
 ```
 
-`append`, `size`, `is_empty`, `clear`, `swarm[i].field` and `for p in swarm` are rewritten
-to operate on the parallel arrays. Inside the loop `p` is a value, not a reference: writing
-`p.x`, capturing `p` in a lambda or storing it beyond the iteration is a compile error,
-because none of them would reach the arrays. Write `swarm[i].x` instead.
+`append`, `size`, `is_empty`, `resize`, `clear`, `swarm[i].field` and `for p in swarm` are
+rewritten to operate on the parallel arrays. Any other method is a compile error naming the
+ones that work. So is assigning a whole element, `swarm[i] = Particle(...)`, since the
+element is not one value anywhere in the output: write its fields instead. Inside the loop
+`p` is a value, not a reference: writing `p.x`, capturing `p` in a lambda or storing it
+beyond the iteration is a compile error, because none of them would reach the arrays. Write
+`swarm[i].x` instead.
 
 An `@soa` array cannot be reached through an instance either. `other.swarm` is not one value,
 so it is a compile error: give the class a method that answers what the caller needs, or drop
@@ -676,8 +701,24 @@ for i, item in enumerate(items):        # index and value
 for k, v in scores:                     # dictionary key and value
 ```
 
-Comparison is left-associative, as in GDScript: `a == b == c` means `(a == b) == c`. There
-is no comparison chaining, so write `0 < hp and hp < max_hp`.
+`<`, `<=`, `>` and `>=` chain: `0 < hp < 100` means `0 < hp and hp < 100`, and the shared
+operand is read once, so `0 < roll() < 10` rolls once. The chain is only taken where
+GDScript could not have meant it: `(0 < hp) < 100` compares a bool with an int, which
+Godot refuses. Where GDScript's own reading is legal the chain is left alone - `a < b < c`
+on three bools stays `(a < b) < c`, since comparing two bools is something Godot will do.
+`==` and `!=` never chain, because `(a == b) == c` is legal GDScript whatever the types:
+`a == b == c` still means `(a == b) == c`. Nor does a type that overloads the operator,
+because the chain is built from the operator itself and would never reach the overload -
+and where GDScript's own reading of that could not work either, GATE refuses the chain
+rather than hand Godot output it will not load. `a < b < c` on a struct whose
+`operator <` returns `bool` is a compile error naming the chain, since the reading left
+is `(a < b) < c`, a bool compared with the struct. Write it as `a < b and b < c`. An
+`operator <` that returns the struct itself is left alone and still chains the way
+GDScript reads it, calling the overload twice, because there the second comparison has a
+meaning.
+
+The chain is an `and`, and binds like one, so it is bracketed where `and` would be and
+nowhere else: `not (0 < hp < 100)` keeps its parentheses, `[0 < hp < 100]` needs none.
 
 ### Multidimensional arrays
 
@@ -726,7 +767,7 @@ Where `??`, `?.` or `?[` need part of an expression computed first, anything to 
 could run code is computed first too, so evaluation order and count match GDScript.
 
 An expression may nest 180 levels, counting one for every operator, call and member: a flat
-chain of 180 terms, or 90 steps of `a()[0]`. Parentheses nest 48. Both are GATE's limits, not
+chain of 180 terms, or 90 steps of `a()[0]`. Parentheses nest 47. Both are GATE's limits, not
 GDScript's, and both exist because GATE's passes recurse in GDScript, which stops at 1024
 calls. Past either, the file is refused with one error rather than compiled from a tree the
 passes could not finish walking. Split the expression into named intermediates.
@@ -866,7 +907,7 @@ arguments are a compile error.
 
 | annotation | effect |
 |---|---|
-| `@observable` | emits `on_<name>_changed(value)` and a getter/setter pair that fires it, also when part of a struct it holds changes |
+| `@observable` | declares a signal `on_<name>_changed(value)` and a getter/setter pair that emits it when the value changes, also when part of a struct it holds changes |
 | `@soa` | stores an array of structs as one array per field |
 | `@packed` | asks for the `Packed*` lowering where it is not automatic |
 | `@required` | on an exported object property of a Node script: asserts in `_ready` that it was set; debug builds only, and not in the editor |
@@ -880,6 +921,11 @@ extends Node
 @export bool use_timer = false
 @export_if(use_timer) float delay = 1.0
 ```
+
+`@observable` writes the signal itself, so a function, signal or field of your own named
+`on_<name>_changed` is a compile error. It is a change notification, not a write
+notification: the setter returns without storing or emitting when the new value equals the
+old one, so assigning the value a field already holds does nothing.
 
 `@required` merges its check into your own `_ready` if you have one. `@export_if` generates
 `_validate_property`, or merges into yours, and makes the condition's properties refresh the

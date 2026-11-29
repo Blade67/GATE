@@ -114,9 +114,13 @@ static func editing(path: String) -> void:
 ## Words that can only appear on a line that declares something. A line carrying
 ## none of them, and no quote that could open or close a `"""` block, cannot change
 ## what the file declares no matter what is typed into it.
+## `for` is here because a loop header declares its loop variable, and the iterable
+## that gives that variable its type is to the right of the cut `_declared_part`
+## makes. A loop line is re-parsed rather than reasoned about.
 const DECLARING: Array[String] = [
 	"func", "var", "const", "class", "class_name", "struct", "interface", "trait",
 	"namespace", "extends", "signal", "enum", "type", "static", "pub", "priv",
+	"for",
 ]
 
 
@@ -154,14 +158,26 @@ static func complete(code: String, path: String, owner: Object) -> Dictionary:
 	var doc: String = String(call_info.get("doc", ""))
 	var chain: Array = _chain_before(head)
 	if not chain.is_empty():
+		# GDScript refuses `self` in a static function outright, so every member
+		# reached through it is a line that cannot compile.
+		if String(chain[0]) == "self" and _in_static_function(module, row + 1, column):
+			return _wrap([], hint, doc)
 		var type_name: String = _resolve_chain(chain, module, reg, row + 1, column)
 		if type_name == "":
+			# An enum is not a type a value can have, so nothing above resolves one.
+			# Its keys are the one thing reachable through its name.
+			if chain.size() == 1:
+				var keys: Array = _enum_options(String(chain[0]), module, reg,
+					row + 1, column)
+				if not keys.is_empty():
+					return _wrap(keys, hint, doc)
 			# The dot is real but the type behind it is not knowable. Saying nothing
 			# is the honest answer; anything else here is a list about a different
 			# object than the one on screen.
 			return _wrap([], hint, doc)
 		var outside: bool = chain.size() > 1 or String(chain[0]) != "self"
-		return _wrap(_members_of(type_name, reg, module, outside), hint, doc)
+		var statics: bool = _is_type_chain(chain, reg)
+		return _wrap(_members_of(type_name, reg, module, outside, statics), hint, doc)
 
 	return _wrap(_in_scope(module, reg, row + 1, column, _after_func(head)), hint, doc)
 
@@ -220,18 +236,38 @@ static func _same_declarations(before: String, after: String) -> bool:
 
 
 ## The part of a line that could name a type or a variable: everything before the
-## first `=`, `(` or `.`.
+## first `=`, `(` or `.`, and past the dots of a namespaced type name.
 static func _declared_part(line: String) -> String:
 	var end: int = line.length()
 	for mark in ["=", "(", "."]:
 		var at: int = line.find(mark)
 		if at >= 0:
 			end = mini(end, at)
-	return line.substr(0, end)
+	return line.substr(0, _past_dots(line, end))
 
 
+## `end` moved past a dotted name that a second name follows, which is a
+## declaration written with a namespaced type, `Combat.Weapon w`, and so is all
+## type. `end` unchanged anywhere else, which is what keeps `v.am` on the cheap
+## path while a member is being typed after the dot.
+static func _past_dots(line: String, end: int) -> int:
+	if end >= line.length() or line[end] != ".":
+		return end
+	var at: int = end
+	while at < line.length() and (line[at] == "." or _is_word(line[at])):
+		at += 1
+	var after: int = at
+	while after < line.length() and line[after] == " ":
+		after += 1
+	if after == at or after >= line.length() or not _is_word(line[after]):
+		return end
+	return at
+
+
+## `:=` declares and infers, so what is right of it is the type of the name left
+## of it, which the cut above does not see.
 static func _is_plain(line: String) -> bool:
-	if line.contains("\"") or line.contains("'"):
+	if line.contains("\"") or line.contains("'") or line.contains(":="):
 		return false
 	for word in DECLARING:
 		var at: int = line.find(word)
@@ -432,6 +468,69 @@ static func _owner_of(path: Array, module: GateAST._Module) -> String:
 	if enclosing != null and enclosing.name != "" and enclosing.form != "namespace":
 		return enclosing.name
 	return module.class_name_decl if module.class_name_decl != "" else THIS_FILE
+
+
+## Whether the function the caret is in is declared `static`.
+##
+## The walk is its own rather than `_locals`' path, because a declaration's
+## recorded column is its keyword's and a modifier before the keyword moves it: a
+## `static func` inside a class records column 9, which `_inside` reads as a block
+## the caret at column 3 is not in.
+static func _in_static_function(module: GateAST._Module, line: int, column: int) -> bool:
+	if module == null:
+		return false
+	var found: GateAST._FuncDecl = _function_above(module.members, line, column)
+	return found != null and found.is_static
+
+
+## The function whose body the caret is in, or null: the last one declared at or
+## above the caret, at the depth the caret is indented to.
+static func _function_above(members: Array, line: int, column: int) -> GateAST._FuncDecl:
+	if column <= _block_column(members):
+		return null
+	var best: GateAST._FuncDecl = null
+	for member in members:
+		var node: Variant = member
+		if node is GateAST._AnnotatedStmt:
+			node = (node as GateAST._AnnotatedStmt).stmt
+		if not (node is GateAST._ASTNode) or (node as GateAST._ASTNode).line > line:
+			continue
+		if node is GateAST._FuncDecl:
+			best = node
+		elif node is GateAST._ClassDecl:
+			best = _function_above((node as GateAST._ClassDecl).members, line, column)
+	return best
+
+
+## The column the members of a block start at. The leftmost member is the one that
+## says where the block is, since a modifier before a keyword moves that member's
+## own column right without moving the block.
+static func _block_column(members: Array) -> int:
+	var out: int = -1
+	for member in members:
+		if member is GateAST._ASTNode:
+			var at: int = (member as GateAST._ASTNode).col
+			if out < 0 or at < out:
+				out = at
+	return maxi(out, 1)
+
+
+## Whether what is left of the dot is a type used as a type, rather than a value.
+## `Enemy.` reaches only what the class itself has; `e.` reaches an instance.
+##
+## An engine singleton and an autoload are named like a type and are values, so
+## both are excluded: `Input.is_action_pressed` is how that API is written.
+static func _is_type_chain(chain: Array, reg: RefCounted) -> bool:
+	for part in chain:
+		var name: String = String(part)
+		if name == "self" or name == "[]" or name.begins_with("@"):
+			return false
+		if _declaration_of(name, reg) == null and not ClassDB.class_exists(name) \
+				and _global_class(name) == "":
+			return false
+		if Engine.has_singleton(name) or not _Autoload.resolve(name).is_empty():
+			return false
+	return true
 
 
 static func _autoload_type(name: String, reg: RefCounted) -> String:
@@ -828,6 +927,101 @@ static func _from_builtin(type_name: String, out: Array, taken: Dictionary) -> v
 		_take(out, taken, option(KIND_ENUM, name, name, FAR))
 
 
+## An enum's keys, as options, or []. The enum the caret's own scope declares wins
+## over one in another file, and a nested `class`'s enum is only looked at when the
+## caret is inside that class: two classes may each declare `enum State`.
+static func _enum_options(name: String, module: GateAST._Module, reg: RefCounted,
+		line: int, column: int) -> Array:
+	var declared: GateAST._EnumDecl = _enum_at(name, module, reg, line, column)
+	if declared == null:
+		return []
+	var out: Array = []
+	var taken: Dictionary = {}
+	for key in declared.keys:
+		_take(out, taken, option(KIND_CONSTANT, String(key), String(key), HERE))
+	return out
+
+
+static func _enum_at(name: String, module: GateAST._Module, reg: RefCounted,
+		line: int, column: int) -> GateAST._EnumDecl:
+	if module != null:
+		var path: Array = []
+		var ignored: Dictionary = {}
+		_locals(module.members, line, ignored, column, path)
+		for index in range(path.size() - 1, -1, -1):
+			if path[index] is GateAST._ClassDecl:
+				var inner: GateAST._EnumDecl = _enum_here(
+					(path[index] as GateAST._ClassDecl).members, name)
+				if inner != null:
+					return inner
+		var here: GateAST._EnumDecl = _enum_here(module.members, name)
+		if here != null:
+			return here
+	if reg != null and reg.enums.has(name):
+		return reg.enums[name]
+	return null
+
+
+## An enum declared directly among `members`, or null. One level only.
+static func _enum_here(members: Array, name: String) -> GateAST._EnumDecl:
+	for member in members:
+		var node: Variant = member
+		if node is GateAST._AnnotatedStmt:
+			node = (node as GateAST._AnnotatedStmt).stmt
+		if node is GateAST._EnumDecl and (node as GateAST._EnumDecl).name == name:
+			return node
+	return null
+
+
+## Every trait a declaration takes its members from, as `[name, declaration]`, the
+## first-named first and a trait's own traits after it.
+##
+## The registry holds declarations as they were written, so the editor has to apply
+## traits the way the checker does. Without this a trait's members exist at run
+## time and nowhere in the editor.
+static func _traits_of(declared: GateAST._ClassDecl, reg: RefCounted) -> Array:
+	if declared.traits.is_empty() or reg == null:
+		return []
+	var out: Array = []
+	var seen: Dictionary = {}
+	var queue: Array = declared.traits.duplicate()
+	while not queue.is_empty():
+		var name: String = String(queue.pop_front())
+		if seen.has(name) or not reg.traits.has(name):
+			continue
+		seen[name] = true
+		var found: GateAST._ClassDecl = reg.traits[name]
+		out.append([name, found])
+		queue.append_array(found.traits)
+	return out
+
+
+## The field or method `member` names directly on `declared`, or null.
+static func _member_node(declared: GateAST._ClassDecl, member: String) -> Variant:
+	for entry in declared.members:
+		if entry is GateAST._VarDecl and (entry as GateAST._VarDecl).name == member:
+			return entry
+		if entry is GateAST._FuncDecl and (entry as GateAST._FuncDecl).name == member:
+			return entry
+	return null
+
+
+## Whether `new(` belongs on a type name. A class and a hand-written script have
+## one, and so does a struct: `S.new()` compiles and runs for both lowerings,
+## checked on 4.7.2, even though `S(...)` is how one is normally written. An
+## interface and a trait are erased, a namespace holds no instance, and a generic
+## template needs its argument before it names anything.
+static func _instantiable(type_name: String, reg: RefCounted) -> bool:
+	if reg != null and reg.generics.has(type_name):
+		return false
+	var declared: GateAST._ClassDecl = _declaration_of(type_name, reg)
+	if declared != null:
+		return declared.form == "class" or declared.form == "struct"
+	if _global_class(type_name) != "":
+		return true
+	return ClassDB.class_exists(type_name) and ClassDB.can_instantiate(type_name)
+
+
 static func _declaration_of(name: String, reg: RefCounted) -> GateAST._ClassDecl:
 	for table in ["structs", "classes", "interfaces", "traits", "namespaces", "generics"]:
 		var declarations: Dictionary = reg.get(table)
@@ -861,13 +1055,22 @@ static func _member_type(owner: String, member: String, reg: RefCounted,
 		else:
 			declared = _declaration_of(owner, reg)
 		if declared != null:
-			for entry in declared.members:
-				if entry is GateAST._VarDecl and (entry as GateAST._VarDecl).name == member:
-					var where: Array = _declaring(owner, declared, module, reg)
-					return _var_type(entry, where[0], String(where[1]), reg)
-				if entry is GateAST._FuncDecl and (entry as GateAST._FuncDecl).name == member:
-					var fd: GateAST._FuncDecl = entry
-					return _type_name(fd.return_type)
+			var holder: String = owner
+			var from: GateAST._ClassDecl = declared
+			var node: Variant = _member_node(declared, member)
+			if node == null:
+				for pair in _traits_of(declared, reg):
+					var mixed: Variant = _member_node(pair[1], member)
+					if mixed != null:
+						holder = String(pair[0])
+						from = pair[1]
+						node = mixed
+						break
+			if node is GateAST._VarDecl:
+				var where: Array = _declaring(holder, from, module, reg)
+				return _var_type(node, where[0], String(where[1]), reg)
+			if node is GateAST._FuncDecl:
+				return _type_name((node as GateAST._FuncDecl).return_type)
 			owner = _base_of(owner, reg, module)
 			continue
 		# Off the end of what GATE compiled, into a `.gd` or the engine.
@@ -921,13 +1124,19 @@ static func _return_type_of(method: Dictionary) -> String:
 ## Everything reachable on `type_name`, its bases, and whatever engine class the
 ## chain of bases finally reaches. Nothing is left out on the way: a list that
 ## stops at the first base GATE did not compile would look complete and be half.
+## `statics` is the type-name case: what is left of the dot is the type itself, not
+## a value of it, so an instance field, an instance method and a signal are all
+## unreachable and offering one steers the user into code Godot refuses.
 static func _members_of(type_name: String, reg: RefCounted,
-		module: GateAST._Module = null, outside: bool = false) -> Array:
+		module: GateAST._Module = null, outside: bool = false,
+		statics: bool = false) -> Array:
 	var out: Array = []
 	var taken: Dictionary = {}
 	if not _builtin(type_name).is_empty():
 		_from_builtin(type_name, out, taken)
 		return out
+	if statics and _instantiable(type_name, reg):
+		_take(out, taken, option(KIND_FUNCTION, "new(", "new(", HERE))
 
 	var current: String = type_name
 	var seen: Dictionary = {}
@@ -944,7 +1153,9 @@ static func _members_of(type_name: String, reg: RefCounted,
 		else:
 			declared = _declaration_of(current, reg)
 		if declared != null:
-			_from_decl(declared, out, taken, location, outside)
+			_from_decl(declared, out, taken, location, outside, statics)
+			for pair in _traits_of(declared, reg):
+				_from_decl(pair[1], out, taken, location, outside, statics)
 			current = _base_of(current, reg, module)
 			continue
 		# A `class_name` in a hand-written `.gd`, then whatever it extends.
@@ -954,11 +1165,11 @@ static func _members_of(type_name: String, reg: RefCounted,
 		var script: Script = ResourceLoader.load(script_path, "", ResourceLoader.CACHE_MODE_REUSE) as Script
 		if script == null:
 			return out
-		_from_script(script, out, taken)
+		_from_script(script, out, taken, statics)
 		current = _script_base(script, reg)
 
 	if current != "" and ClassDB.class_exists(current):
-		_from_class_db(current, out, taken)
+		_from_class_db(current, out, taken, statics)
 	return out
 
 
@@ -1027,19 +1238,25 @@ static func _script_class_name(script: Script, reg: RefCounted) -> String:
 
 
 static func _from_decl(declared: GateAST._ClassDecl, out: Array, taken: Dictionary,
-		location: int, outside: bool = false) -> void:
+		location: int, outside: bool = false, statics: bool = false) -> void:
 	for member in declared.members:
 		if member is GateAST._FuncDecl:
 			var fd: GateAST._FuncDecl = member
 			if fd.accessor or fd.name.begins_with("__") or (outside and fd.name.begins_with("_")):
 				continue
+			if statics and not fd.is_static:
+				continue
 			_take(out, taken, option(KIND_FUNCTION, fd.name + "(", fd.name + "(", location))
 		elif member is GateAST._VarDecl:
 			var vd: GateAST._VarDecl = member
+			if statics and not vd.is_const:
+				continue
 			_take(out, taken, option(KIND_CONSTANT if vd.is_const else KIND_MEMBER,
 				vd.name, vd.name, location))
 		elif member is GateAST._SignalDecl:
 			var sd: GateAST._SignalDecl = member
+			if statics:
+				continue
 			_take(out, taken, option(KIND_SIGNAL, sd.name, sd.name, location))
 		elif member is GateAST._EnumDecl:
 			var ed: GateAST._EnumDecl = member
@@ -1052,17 +1269,24 @@ static func _from_decl(declared: GateAST._ClassDecl, out: Array, taken: Dictiona
 			_take(out, taken, option(KIND_CLASS, cd.name, cd.name, location))
 
 
-static func _from_script(script: Script, out: Array, taken: Dictionary) -> void:
+static func _from_script(script: Script, out: Array, taken: Dictionary,
+		statics: bool = false) -> void:
 	for method in script.get_script_method_list():
 		var name: String = String(method["name"])
+		if statics and (int(method.get("flags", 0)) & METHOD_FLAG_STATIC) == 0:
+			continue
 		if not name.begins_with("_"):
 			_take(out, taken, option(KIND_FUNCTION, name + "(", name + "(", OTHER_USER_CODE))
 	for property in script.get_script_property_list():
 		var name: String = String(property["name"])
+		if statics:
+			continue
 		if (int(property["usage"]) & PROPERTY_USAGE_SCRIPT_VARIABLE) != 0:
 			_take(out, taken, option(KIND_MEMBER, name, name, OTHER_USER_CODE))
 	for signal_ in script.get_script_signal_list():
 		var name: String = String(signal_["name"])
+		if statics:
+			continue
 		_take(out, taken, option(KIND_SIGNAL, name, name, OTHER_USER_CODE))
 	for name in script.get_script_constant_map():
 		_take(out, taken, option(KIND_CONSTANT, String(name), String(name), OTHER_USER_CODE))
@@ -1070,16 +1294,23 @@ static func _from_script(script: Script, out: Array, taken: Dictionary) -> void:
 
 ## `class_get_*_list(name, false)` already walks the engine's own inheritance, so one
 ## pass covers `Node2D` up through `CanvasItem`, `Node` and `Object`.
-static func _from_class_db(class_name_: String, out: Array, taken: Dictionary) -> void:
+static func _from_class_db(class_name_: String, out: Array, taken: Dictionary,
+		statics: bool = false) -> void:
 	for method in ClassDB.class_get_method_list(class_name_, false):
 		var name: String = String(method["name"])
+		if statics and (int(method.get("flags", 0)) & METHOD_FLAG_STATIC) == 0:
+			continue
 		if not name.begins_with("_"):
 			_take(out, taken, option(KIND_FUNCTION, name + "(", name + "(", FAR))
 	for property in ClassDB.class_get_property_list(class_name_, false):
 		var name: String = String(property["name"])
+		if statics:
+			continue
 		if not name.begins_with("_") and not name.contains("/"):
 			_take(out, taken, option(KIND_MEMBER, name, name, FAR))
 	for signal_ in ClassDB.class_get_signal_list(class_name_, false):
+		if statics:
+			continue
 		_take(out, taken, option(KIND_SIGNAL, String(signal_["name"]),
 			String(signal_["name"]), FAR))
 	for constant in ClassDB.class_get_integer_constant_list(class_name_, false):
@@ -1484,13 +1715,12 @@ static func _method_of(owner: String, method: String, reg: RefCounted,
 		else:
 			declared = _declaration_of(current, reg)
 		if declared != null:
-			var found: GateAST._FuncDecl = null
-			for entry in declared.members:
-				if entry is GateAST._FuncDecl and (entry as GateAST._FuncDecl).name == method:
-					var fd: GateAST._FuncDecl = entry
-					if found == null or (found.params.size() <= index
-							and fd.params.size() > index):
-						found = fd
+			var found: GateAST._FuncDecl = _declared_method(declared, method, index)
+			if found == null:
+				for pair in _traits_of(declared, reg):
+					found = _declared_method(pair[1], method, index)
+					if found != null:
+						break
 			if found != null:
 				return found
 			current = _base_of(current, reg, module)
@@ -1513,16 +1743,43 @@ static func _method_of(owner: String, method: String, reg: RefCounted,
 	return null
 
 
+## The method `method` names directly on `declared`, picking the arity overload
+## still taking an argument where the caret is, or null.
+static func _declared_method(declared: GateAST._ClassDecl, method: String,
+		index: int) -> GateAST._FuncDecl:
+	var found: GateAST._FuncDecl = null
+	for entry in declared.members:
+		if entry is GateAST._FuncDecl and (entry as GateAST._FuncDecl).name == method:
+			var fd: GateAST._FuncDecl = entry
+			if found == null or (found.params.size() <= index
+					and fd.params.size() > index):
+				found = fd
+	return found
+
+
 static func _hint_of_decl(decl: GateAST._FuncDecl, index: int) -> String:
 	var parts: PackedStringArray = PackedStringArray()
 	for i in decl.params.size():
 		var p: GateAST._Param = decl.params[i]
-		var text: String = _typed(p.name, _type_name(p.type))
+		var text: String = _typed(("..." if p.is_rest else "") + p.name, _hint_type(p.type))
 		var default: String = _written(p.default)
 		if default != "":
 			text += " = " + default
 		parts.append(_marked(text, i == index))
-	return "%s %s(%s)" % [_returned(_type_name(decl.return_type)), decl.name, ", ".join(parts)]
+	return "%s %s(%s)" % [_returned(_hint_type(decl.return_type)), decl.name,
+		", ".join(parts)]
+
+
+## A type as a hint spells it: canonicalised the way `_type_name` does, and then
+## with the `?` put back. A hint without it says the value cannot be null, which is
+## the opposite of what the declaration says.
+static func _hint_type(type: GateAST._TypeRef) -> String:
+	if type == null:
+		return ""
+	var text: String = _type_name(type)
+	if text == "" or not type.nullable or text.ends_with("?"):
+		return text
+	return text + "?"
 
 
 static func _hint_of_info(method: Dictionary, index: int) -> String:

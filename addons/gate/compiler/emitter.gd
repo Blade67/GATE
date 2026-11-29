@@ -87,6 +87,7 @@ func emit(mod: GateAST._Module, diags: GateDiagnostics, path: String) -> Diction
 	_mono_template.clear()
 	for mg in _instantiations:
 		_mono_template[mg] = String(((_instantiations[mg] as Array)[0] as Object).get("name"))
+	_index_generic_ops()
 
 	for hl in HEADER_LINES:
 		_line((hl as String) % path if (hl as String).contains("%s") else hl, 1)
@@ -97,6 +98,13 @@ func emit(mod: GateAST._Module, diags: GateDiagnostics, path: String) -> Diction
 		_blank_gap(head)
 	for ha in mod.header_annotations:
 		_emit_annotation(ha)
+	var hdr_line: int = 0
+	if mod.class_name_decl != "":
+		hdr_line = mod.class_name_line
+	elif mod.extends_type != null:
+		hdr_line = mod.extends_line
+	if hdr_line > head:
+		_blank_gap(hdr_line)
 	if mod.class_name_decl != "":
 		var cn: String = "class_name " + mod.class_name_decl
 		_line(cn, mod.class_name_line)
@@ -235,6 +243,10 @@ func _emit_monomorphised() -> void:
 	for mangled in _instantiations:
 		var pair: Array = _instantiations[mangled]
 		if pair[0] is GateAST._FuncDecl:
+			# One declared inside a class is emitted by `_emit_class_monomorphisations`,
+			# in that class.
+			if _generic_fn_owner.has(pair[0]):
+				continue
 			_subst = pair[1]
 			_subst_depth = pair[2] if pair.size() > 2 else {}
 			_subst_types = pair[3] if pair.size() > 3 else {}
@@ -242,12 +254,14 @@ func _emit_monomorphised() -> void:
 			var gfd: GateAST._FuncDecl = pair[0]
 			var kept_name: String = gfd.name
 			var kept_params: Array = gfd.generic_params
+			var bound_fn: Array = _bind_type_values(gfd)
 			gfd.name = mangled
 			gfd.generic_params = []
 			_blank_line(gfd.line)
 			_emit_func(gfd)
 			gfd.name = kept_name
 			gfd.generic_params = kept_params
+			_unbind_type_values(bound_fn)
 			_subst = {}
 			_subst_depth = {}
 			_subst_types = {}
@@ -267,13 +281,103 @@ func _emit_monomorphised() -> void:
 		cd.name = mangled
 		var saved_params: Array = cd.generic_params
 		cd.generic_params = []
+		var bound_cls: Array = _bind_type_values(cd)
 		_emit_class(cd)
+		_unbind_type_values(bound_cls)
 		cd.name = saved_name
 		cd.generic_params = saved_params
 		_subst = {}
 		_subst_depth = {}
 		_subst_types = {}
 		_subst_nullable = {}
+
+
+## A generic method's monomorphisations, emitted inside the class that declares it:
+## the body reads that class's own members, so file scope is not an option. The
+## substitution is the class's merged with the method's, the method's winning.
+func _emit_class_monomorphisations(cd: GateAST._ClassDecl) -> void:
+	if _generic_fn_owner.is_empty():
+		return
+	var class_subst: Dictionary = _subst
+	var class_depth: Dictionary = _subst_depth
+	var class_types: Dictionary = _subst_types
+	var class_nullable: Dictionary = _subst_nullable
+	for mangled in _instantiations:
+		var pair: Array = _instantiations[mangled]
+		if not (pair[0] is GateAST._FuncDecl) or _generic_fn_owner.get(pair[0], null) != cd:
+			continue
+		var gfd: GateAST._FuncDecl = pair[0]
+		_subst = _merged_subst(class_subst, pair[1])
+		_subst_depth = _merged_subst(class_depth, pair[2] if pair.size() > 2 else {})
+		_subst_types = _merged_subst(class_types, pair[3] if pair.size() > 3 else {})
+		_subst_nullable = _merged_subst(class_nullable, pair[4] if pair.size() > 4 else {})
+		var kept_name: String = gfd.name
+		var kept_params: Array = gfd.generic_params
+		var bound_m: Array = _bind_type_values(gfd)
+		gfd.name = mangled
+		gfd.generic_params = []
+		_blank_line(gfd.line)
+		_emit_func(gfd)
+		gfd.name = kept_name
+		gfd.generic_params = kept_params
+		_unbind_type_values(bound_m)
+	_subst = class_subst
+	_subst_depth = class_depth
+	_subst_types = class_types
+	_subst_nullable = class_nullable
+
+
+static func _merged_subst(outer: Dictionary, inner: Dictionary) -> Dictionary:
+	var out: Dictionary = outer.duplicate()
+	for k in inner:
+		out[k] = inner[k]
+	return out
+
+
+## A type parameter written where a *value* goes - `T.new()` - substituted for the
+## duration of one monomorphisation, the way `cd.name` is. The return type was already
+## rewritten and the expression was not, so the body named a `T` that does not exist
+## and the output did not load, with no diagnostic. Returns what to put back.
+func _bind_type_values(node) -> Array:
+	var out: Array = []
+	_bind_type_values_in(node, out)
+	return out
+
+
+func _bind_type_values_in(node, out: Array) -> void:
+	if node is Array:
+		for e in node:
+			_bind_type_values_in(e, out)
+		return
+	if node == null or not (node is Object):
+		return
+	if node is GateAST._Member and (node as GateAST._Member).target is GateAST._Ident:
+		var id: GateAST._Ident = (node as GateAST._Member).target
+		if id.generic_type == null and _subst.has(id.name) \
+				and String(_subst[id.name]) != id.name:
+			var bound: String = String(_subst[id.name])
+			out.append([id, id.name])
+			# Only a class can stand in a value position. A builtin or a
+			# vector-lowered struct is reported rather than emitted as nonsense.
+			var vs: Dictionary = _struct_of(bound)
+			if GateTypes.BUILTIN.has(GateTypes.canonical(bound)) \
+					or GateTypes.is_shorthand(bound) \
+					or (not vs.is_empty() and String(vs.get("lowering", "")) == "vector"):
+				diagnostics.error(
+					"'%s' stands for '%s' in this instantiation, and '%s' cannot be used "
+						% [id.name, bound, bound] + "as a value",
+					(node as GateAST._Member).line, (node as GateAST._Member).col,
+					"a type parameter in a value position, as in `%s.%s`, only works where "
+						% [id.name, (node as GateAST._Member).name]
+					+ "the type argument is a class.")
+			id.name = bound
+	for pn in GateAST.child_names(node):
+		_bind_type_values_in((node as Object).get(pn), out)
+
+
+static func _unbind_type_values(bound: Array) -> void:
+	for pr in bound:
+		((pr[0]) as GateAST._Ident).name = String(pr[1])
 
 
 func _emit_member(m) -> void:
@@ -288,7 +392,11 @@ func _emit_member(m) -> void:
 	elif m is GateAST._ClassDecl:
 		_emit_class(m)
 	elif m is GateAST._FuncDecl:
-		if not (m as GateAST._FuncDecl).generic_params.is_empty() and _subst.is_empty():
+		# A generic function is a template: never emitted as written, only once
+		# per set of type arguments, from `_emit_monomorphised`. That holds inside a
+		# monomorphised class too - `_subst` is set there, so the template itself was
+		# emitted with its own `U` left standing beside the real monomorphisation.
+		if not (m as GateAST._FuncDecl).generic_params.is_empty():
 			return
 		_emit_func(m)
 	elif m is GateAST._VarDecl:
@@ -425,6 +533,7 @@ func _emit_class(cd: GateAST._ClassDecl) -> void:
 	var before: int = _out.size()
 	for m in cd.members:
 		_emit_member(m)
+	_emit_class_monomorphisations(cd)
 	_close_class_scope()
 	if _init_helper_scopes.has(_scope_class):
 		_emit_init_helper(_indent)
@@ -568,13 +677,25 @@ func _warn_narrowed(what: String, types: Array, line: int, col: int) -> void:
 	if narrowed.is_empty():
 		return
 	_warned_narrow = true
+	var loss: String = _narrowing_loss(narrowed.has("float"), narrowed.has("int"))
+	var wider: String = "f64" if not narrowed.has("int") else ("i64" if not narrowed.has("float")
+		else "f64` / `i64")
 	diagnostics.warn(
 		"%s stores its %s field(s) as 32-bit" % [what, " and ".join(narrowed)],
 		line, col,
 		"that is what makes the packing worth doing, and it is what an engine "
 		+ "stores a position in - but GDScript's own float and int are 64-bit, so "
-		+ "`1e300` reads back as `inf`. Write `f64` / `i64` instead to keep the "
+		+ "%s. Write `%s` instead to keep the " % [loss, wider]
 		+ "full width (the struct is then emitted as a class). Reported once per file.")
+
+
+static func _narrowing_loss(has_float: bool, has_int: bool) -> String:
+	if has_float and has_int:
+		return ("a float saturates (`1e300` reads back as `inf`) and an int wraps "
+			+ "(`3000000000` reads back as `-1294967296`)")
+	if has_int:
+		return "an int wraps: `3000000000` reads back as `-1294967296`, and `1 << 40` as `0`"
+	return "a float saturates: `1e300` reads back as `inf`"
 
 
 func _emit_interface_doc(_cd: GateAST._ClassDecl) -> void:
@@ -584,10 +705,12 @@ func _emit_interface_doc(_cd: GateAST._ClassDecl) -> void:
 func _emit_interface_marker(cd: GateAST._ClassDecl) -> void:
 	if cd.interface_names.is_empty():
 		return
-	var quoted: PackedStringArray = PackedStringArray()
 	for n in cd.interface_names:
-		quoted.append("\"%s\"" % n)
-	_line("const __gate_impl := [%s]" % ", ".join(quoted), cd.line)
+		_line("func __gate_impl_%s() -> void:" % n, cd.line)
+		_indent += 1
+		_line("pass", cd.line)
+		_indent -= 1
+		_blank_line(1)
 
 
 func _emit_namespace(cd: GateAST._ClassDecl) -> void:
@@ -682,11 +805,16 @@ func _emit_struct_init(cd: GateAST._ClassDecl, fields: Array) -> void:
 			dv = _default_for(fv.type, false)
 		ps.append("%s%s: %s = %s" % [pre, fv.name, ft, dv])
 		renames[fv.name] = pre + fv.name
+	var deep: String = _deep_helper(st) if not st.is_empty() else _free_name(member_names, "_gate_deep")
 	_blank_line(cd.line)
 	_line("func _init(%s) -> void:" % ", ".join(ps), cd.line)
 	_indent += 1
 	for f2 in fields:
-		_line("%s = %s%s" % [(f2 as GateAST._VarDecl).name, pre, (f2 as GateAST._VarDecl).name], cd.line)
+		var iv: GateAST._VarDecl = f2
+		var bound: String = pre + iv.name
+		if _holds_containers(iv.type):
+			bound = "%s(%s)" % [deep, bound]
+		_line("%s = %s" % [iv.name, bound], cd.line)
 	_indent -= 1
 
 	for i in fields.size():
@@ -711,15 +839,12 @@ func _emit_struct_init(cd: GateAST._ClassDecl, fields: Array) -> void:
 	if not st.is_empty() and _has_instance_default(st):
 		_emit_keyed_builder(cd, fields, st, member_names, pre)
 
-	var deep: String = _deep_helper(st) if not st.is_empty() else _free_name(member_names, "_gate_deep")
 	var copies: PackedStringArray = PackedStringArray()
 	for f3 in fields:
 		var cv: GateAST._VarDecl = f3
 		var cst: Dictionary = _struct_of(cv.type.name) if cv.type != null and cv.type.array_depth == 0 \
 			and not cv.type.is_dict() else {}
-		if _holds_containers(cv.type):
-			copies.append("%s(%s)" % [deep, cv.name])
-		elif cst.is_empty() or cst["lowering"] == "vector":
+		if _holds_containers(cv.type) or cst.is_empty() or cst["lowering"] == "vector":
 			copies.append(cv.name)
 		elif cv.type.nullable:
 			copies.append("(%s._gate_copy() if %s != null else null)" % [cv.name, cv.name])
@@ -933,6 +1058,9 @@ func _emit_func(fd: GateAST._FuncDecl) -> void:
 	for a in fd.annotations:
 		_emit_annotation(a)
 
+	if fd.mangled_name == "" and not fd.is_operator and _cur_class != "":
+		_check_cross_class_arity(fd)
+
 	var name: String = fd.mangled_name if fd.mangled_name != "" else fd.name
 	if fd.visibility == "priv" and not name.begins_with("_"):
 		name = "_" + name
@@ -962,6 +1090,75 @@ func _emit_func(fd: GateAST._FuncDecl) -> void:
 	_indent -= 1
 	_blank_line(fd.line)
 	_emit_default_helpers(helpers, is_static, fd.line)
+
+
+func _check_cross_class_arity(fd: GateAST._FuncDecl) -> void:
+	if fd.name.begins_with("_"):
+		return
+	var seen: Dictionary = {}
+	var c: String = _base_name_of(_cur_class)
+	while c != "" and not seen.has(c):
+		seen[c] = true
+		var fns: Array = _class_funcs_named(c, fd.name)
+		if not fns.is_empty():
+			var other: GateAST._FuncDecl = null
+			for f in fns:
+				var bfd: GateAST._FuncDecl = f
+				if bfd.mangled_name != "" or _override_fits(bfd, fd):
+					return
+				if other == null:
+					other = bfd
+			if other != null:
+				diagnostics.error(
+					"'%s' cannot be overloaded by argument count across a class boundary: '%s' "
+						% [fd.name, c]
+					+ "already declares '%s' with %d parameter(s)" % [fd.name, other.params.size()],
+					fd.line, fd.col,
+					"GATE mangles an overload set per class body, so a base class keeps the "
+					+ "plain name and GDScript then requires this one to match its signature. "
+					+ "Declare both arities in the same class, or give this one another name.")
+			return
+		c = _base_name_of(c)
+
+
+func _base_name_of(cls: String) -> String:
+	if _class_bases.has(cls):
+		return String(_class_bases[cls])
+	if _reg_bases.has(cls):
+		return String(_reg_bases[cls])
+	return ""
+
+
+static func _rest_tailed(fd: GateAST._FuncDecl) -> bool:
+	return (not fd.params.is_empty()
+		and (fd.params[fd.params.size() - 1] as GateAST._Param).is_rest)
+
+
+static func _override_fits(base_fd: GateAST._FuncDecl, fd: GateAST._FuncDecl) -> bool:
+	if _rest_tailed(base_fd) or _rest_tailed(fd):
+		return true
+	var nb: int = base_fd.params.size()
+	var nd: int = fd.params.size()
+	if nd == nb:
+		return true
+	if nd < nb:
+		return false
+	for i in range(nb, nd):
+		if (fd.params[i] as GateAST._Param).default == null:
+			return false
+	return true
+
+
+func _class_funcs_named(cls: String, name: String) -> Array:
+	var fns: Array = (_class_funcs.get(cls, {}) as Dictionary).get(name, [])
+	if not fns.is_empty():
+		return fns
+	var out: Array = []
+	if _reg_classes.has(cls) and _reg_classes[cls] is GateAST._ClassDecl:
+		for m in (_reg_classes[cls] as GateAST._ClassDecl).members:
+			if m is GateAST._FuncDecl and (m as GateAST._FuncDecl).name == name:
+				out.append(m)
+	return out
 
 
 func _emit_fn_body(fd: GateAST._FuncDecl) -> void:
@@ -1109,15 +1306,24 @@ func _emit_scalar_replaced(vd: GateAST._VarDecl) -> void:
 			tr.name = String(ftypes[i]) if i < ftypes.size() else "Variant"
 		var mapped: String = _map_type(tr)
 		var value: String = ""
+		var deep_copied: bool = false
 		if i < args.size():
 			value = _copy_value(args[i])
+			if _holds_containers(tr):
+				var sref: GateAST._TypeRef = GateAST._TypeRef.new()
+				sref.name = sname
+				value = "%s.%s(%s)" % [_map_type(sref), _deep_helper(st), value]
+				deep_copied = true
 		else:
 			value = _render_default(st, i, comps, ctor, vd)
 		_flush_pending(vd.line)
 		var local: String = _scalar_names["%s.%s" % [vd.name, fields[i]]]
 		comps[fields[i]] = local
 		_fn_locals[local] = {}
-		if mapped != "" and mapped != "Variant":
+		if deep_copied and (mapped.begins_with("Array[") or mapped.begins_with("Dictionary[")):
+			_line("var %s: %s = %s" % [local, mapped, _default_for(tr, false)], vd.line)
+			_line("%s.assign(%s)" % [local, value], vd.line)
+		elif mapped != "" and mapped != "Variant":
 			_line("var %s: %s = %s" % [local, mapped, value], vd.line)
 		else:
 			_line("var %s = %s" % [local, value], vd.line)
@@ -1697,6 +1903,11 @@ static func _retab(line: String, base: int, unit: int, outer: int) -> String:
 	return "	".repeat(outer + levels) + line.substr(spaces)
 
 
+static func _ref_container_name(t: String) -> bool:
+	return (t == "Array" or t.begins_with("Array[") or t == "Dictionary"
+		or t.begins_with("Dictionary[") or GateTypes.PACKED_TYPE_NAMES.has(t))
+
+
 func _emit_observable(vd: GateAST._VarDecl, name: String, value_src: String) -> void:
 	var tname: String = _map_type(vd.type) if vd.type != null else ""
 	var sig_param: String = "value" + (": " + tname if tname != "" else "")
@@ -1727,7 +1938,16 @@ func _emit_observable(vd: GateAST._VarDecl, name: String, value_src: String) -> 
 	if obs_eq != "":
 		_line("if %s(%s, v): return" % [obs_eq, backing], vd.line)
 	elif tname == "" or tname == "Variant":
-		_line("if typeof(%s) == typeof(v) and %s == v: return" % [backing, backing], vd.line)
+		_line("if typeof(v) >= TYPE_DICTIONARY:", vd.line)
+		_indent += 1
+		_line("if is_same(%s, v): return" % backing, vd.line)
+		_indent -= 1
+		_line("elif typeof(%s) == typeof(v) and %s == v:" % [backing, backing], vd.line)
+		_indent += 1
+		_line("return", vd.line)
+		_indent -= 1
+	elif _ref_container_name(tname):
+		_line("if is_same(%s, v): return" % backing, vd.line)
 	else:
 		_line("if %s == v: return" % backing, vd.line)
 	_line("%s = v" % backing, vd.line)
@@ -1858,7 +2078,7 @@ func _emit_struct_fill(e, line: int) -> bool:
 		return false
 	var ct: GateAST._TypeRef = _container_tref(cm.target)
 	if not _is_array_tref(ct):
-		return false
+		return _emit_guarded_fill(e, cm, ct, line)
 	var et: GateAST._TypeRef = _array_elem(ct)
 	if et == null or _copied("v", et) == "v":
 		return false
@@ -1870,6 +2090,36 @@ func _emit_struct_fill(e, line: int) -> bool:
 	_line("for %s in %s.size():" % [i, arr], line)
 	_indent += 1
 	_line("%s[%s] = %s" % [arr, i, _copied(v, et)], line)
+	_indent -= 1
+	return true
+
+
+static func _unknown_container_tref(t: GateAST._TypeRef) -> bool:
+	if t == null:
+		return true
+	if t.array_depth != 0 or t.is_dict() or t.is_set() or t.is_union() or t.is_tuple():
+		return false
+	var cn: String = GateTypes.canonical(t.name)
+	return cn == "Array" or cn == "Variant"
+
+
+func _emit_guarded_fill(e, cm: GateAST._Member, ct: GateAST._TypeRef, line: int) -> bool:
+	if not _structs_visible() or not _unknown_container_tref(ct):
+		return false
+	var arr: String = _render_once(cm.target, _postfix_base(cm.target))
+	var v: String = _new_tmp()
+	_hoist("var %s = %s" % [v, _expr((e as GateAST._Call).args[0])])
+	var i: String = _new_tmp()
+	_flush_pending(line)
+	_line("if %s is Object and %s.has_method(\"_gate_copy\"):" % [v, v], line)
+	_indent += 1
+	_line("for %s in %s.size():" % [i, arr], line)
+	_indent += 1
+	_line("%s[%s] = %s._gate_copy()" % [arr, i, v], line)
+	_indent -= 2
+	_line("else:", line)
+	_indent += 1
+	_line("%s.fill(%s)" % [arr, v], line)
 	_indent -= 1
 	return true
 
@@ -2252,10 +2502,12 @@ func _emit_swizzle_write(a: GateAST._AssignStmt, m: GateAST._Member, sw: Diction
 			return
 	if not _no_swizzle_below(m):
 		return
-	var rsize: int = int(SWIZZLE_SIZES.get(GateTypes.canonical(_declared_type_of(a.value)), 0))
+	var vtype: String = GateTypes.canonical(_declared_type_of(a.value))
+	var rsize: int = int(SWIZZLE_SIZES.get(vtype, 0))
+	var scalar: bool = vtype == "float" or vtype == "int"
 	if rsize != 0 and rsize != m.name.length():
 		diagnostics.error("'%s' names %d component(s) but the value is a %s"
-				% [m.name, m.name.length(), GateTypes.canonical(_declared_type_of(a.value))],
+				% [m.name, m.name.length(), vtype],
 			a.line, a.col, "the right side needs exactly one component per letter.")
 		return
 	var spine = _lvalue_spine(m.target)
@@ -2269,7 +2521,10 @@ func _emit_swizzle_write(a: GateAST._AssignStmt, m: GateAST._Member, sw: Diction
 	_hoist("var %s = %s" % [rhs, _copy_value(a.value)])
 	_flush_pending(a.line)
 	for i in m.name.length():
-		_line("%s.%s = %s.%s" % [cell, m.name[i], rhs, GateTypes.VECTOR_COMPONENTS[i]], a.line)
+		if scalar:
+			_line("%s.%s = %s" % [cell, m.name[i], rhs], a.line)
+		else:
+			_line("%s.%s = %s.%s" % [cell, m.name[i], rhs, GateTypes.VECTOR_COMPONENTS[i]], a.line)
 	if not direct:
 		_line("%s = %s" % [base, cell], a.line)
 
@@ -2417,6 +2672,8 @@ func _emit_if(st: GateAST._IfStmt) -> void:
 	var opened: int = 0
 	for pair in st.elifs:
 		var el: int = (pair[0] as GateAST._Expr).line
+		var kw_line: int = int(pair[2]) if pair.size() > 2 and int(pair[2]) > 0 else el
+		_blank_gap(kw_line)
 		var ec: String = _expr(pair[0])
 		if not _pending.is_empty():
 			_line("else:", el)
@@ -2432,6 +2689,8 @@ func _emit_if(st: GateAST._IfStmt) -> void:
 		_emit_body(pair[1], el)
 	if not st.else_body.is_empty():
 		var ol: int = st.else_line if st.else_line > 0 else st.line
+		if st.else_line > 0:
+			_blank_gap(st.else_line)
 		_line("else:", ol)
 		_emit_body(st.else_body, ol)
 	_indent -= opened
@@ -2584,25 +2843,65 @@ static func _iterates_keys(it) -> bool:
 		and ((it as GateAST._Call).callee as GateAST._Member).name == "keys")
 
 
+func _indexable_iter(e) -> bool:
+	if e is GateAST._ArrayLit:
+		return true
+	if e is GateAST._DictLit:
+		return false
+	var tr: GateAST._TypeRef = _container_tref(e)
+	if tr == null or tr.is_union():
+		return false
+	if tr.array_depth > 0 or tr.is_tuple():
+		return true
+	if tr.is_dict() or tr.is_set() or not _dict_parts(tr).is_empty():
+		return false
+	var cn: String = GateTypes.canonical(tr.name)
+	return cn == "Array" or GateTypes.PACKED_TYPE_NAMES.has(cn)
+
+
 func _emit_for_inner(st: GateAST._ForStmt) -> void:
 	if st.is_enumerate and st.var_names.size() == 2:
 		var call: GateAST._Call = st.iterable
+		var indexable: bool = call.args.is_empty() or _indexable_iter(call.args[0])
 		var target: String = _expr(call.args[0]) if not call.args.is_empty() else "[]"
 		_flush_pending(st.line)
 		var tmp: String = _new_tmp()
 		_line("var %s = %s" % [tmp, target], st.line)
-		var etr: GateAST._TypeRef = _elem_tref_of(call.args[0]) if not call.args.is_empty() else null
-		_line("for %s in range(%s.size()):" % [st.var_names[0], tmp], st.line)
-		_indent += 1
-		_line("var %s = %s" % [st.var_names[1],
-			_copied("%s[%s]" % [tmp, st.var_names[0]], etr)], st.line)
-		_indent -= 1
+		var etr: GateAST._TypeRef = null
+		if not call.args.is_empty():
+			etr = _elem_tref_of(call.args[0]) if indexable else _loop_elem_tref(call.args[0])
+		if indexable:
+			_line("for %s in range(%s.size()):" % [st.var_names[0], tmp], st.line)
+			_indent += 1
+			_line("var %s = %s" % [st.var_names[1],
+				_copied("%s[%s]" % [tmp, st.var_names[0]], etr)], st.line)
+			_indent -= 1
+		else:
+			var ctr: String = _new_tmp()
+			_line("var %s = -1" % ctr, st.line)
+			_line("for %s in %s:" % [st.var_names[1], tmp], st.line)
+			_indent += 1
+			_line("%s += 1" % ctr, st.line)
+			_line("var %s = %s" % [st.var_names[0], ctr], st.line)
+			var cp: String = _copied(String(st.var_names[1]), etr)
+			if cp != String(st.var_names[1]):
+				_line("%s = %s" % [st.var_names[1], cp], st.line)
+			_indent -= 1
 		_loop_vars_in_scope(st)
 		_bind_elem(String(st.var_names[1]), etr)
 		_emit_body(st.body, st.line)
 		return
 
 	if st.var_names.size() == 2:
+		if _indexable_iter(st.iterable):
+			diagnostics.error(
+				"`for %s, %s in ...` reads each key and then the value it maps to, so it "
+					% [st.var_names[0], st.var_names[1]]
+				+ "needs a Dictionary, and this is an array",
+				st.line, st.col,
+				"for an index and an element write `for %s, %s in enumerate(...)`; for the "
+					% [st.var_names[0], st.var_names[1]]
+				+ "elements alone write `for %s in ...`" % st.var_names[1])
 		var it: String = _expr(st.iterable)
 		var vtr: GateAST._TypeRef = _elem_tref_of(st.iterable)
 		_flush_pending(st.line)
@@ -2749,6 +3048,7 @@ func _emit_match(st: GateAST._MatchStmt) -> void:
 			if p is GateAST._RawExpr:
 				var raw: GateAST._RawExpr = p
 				var mapped_text: String = _map_pattern_shorthand(raw.text, raw.line, raw.col)
+				_pattern_struct_ctor_error(raw.text, raw.line, raw.col)
 				var pc: Dictionary = _pattern_copies(mapped_text, st.subject)
 				parts.append(String(pc["text"]))
 				bind_copies.append_array(pc["lines"])
@@ -2791,6 +3091,7 @@ func _emit_match(st: GateAST._MatchStmt) -> void:
 		var arm_line: int = st.line
 		if not pats.is_empty() and pats[0] != null and pats[0].line > 0:
 			arm_line = pats[0].line
+		_blank_gap(arm_line)
 		_line(head + ":", arm_line)
 		_indent += 1
 		for bc in bind_copies:
@@ -2813,6 +3114,8 @@ func _appended_value(a: GateAST._AssignStmt) -> String:
 	if sname == "":
 		sname = _innermost_struct(_container_tref(a.value))
 	if sname == "" or not _is_value_class(sname):
+		return text
+	if a.value is GateAST._ArrayLit:
 		return text
 	return "%s.%s(%s)" % [_struct_class_text(sname), _deep_helper(_struct_of(sname)), text]
 

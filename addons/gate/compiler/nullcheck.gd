@@ -241,6 +241,21 @@ func _retype_local(name: String, t: GateAST._TypeRef) -> void:
 		_locals.erase(name)
 
 
+func _carry_nullable(name: String, t: GateAST._TypeRef, value) -> GateAST._TypeRef:
+	var prior: GateAST._TypeRef = _inferred.get(name, null)
+	if prior == null or not prior.nullable:
+		return t
+	if t == null:
+		return prior if _is_null_literal(value) else null
+	if t.describe().rstrip("?") == prior.describe().rstrip("?"):
+		return prior
+	if t.nullable:
+		return t
+	var out: GateAST._TypeRef = GateChecker.copy_type(t)
+	out.nullable = true
+	return out
+
+
 func _follows_assignments(name: String) -> bool:
 	return _local_names.has(name) and not _fixed.has(name)
 
@@ -253,6 +268,7 @@ func _check_func(fd: GateAST._FuncDecl, cls: String) -> void:
 	_elem_reported = {}
 	var saved_env: Dictionary = _env
 	var saved_narrowed: Dictionary = _narrowed
+	var saved_killed: Dictionary = _killed_by
 	var saved_fresh: Dictionary = _fresh
 	var saved_inferred: Dictionary = _inferred
 	var saved_fixed: Dictionary = _fixed
@@ -261,6 +277,7 @@ func _check_func(fd: GateAST._FuncDecl, cls: String) -> void:
 	var saved_ret: GateAST._TypeRef = _ret
 	_env = {}
 	_narrowed = {}
+	_killed_by = {}
 	_fresh = _scan_fresh(fd.body, null)
 	_inferred = {}
 	_fixed = {}
@@ -295,6 +312,7 @@ func _check_func(fd: GateAST._FuncDecl, cls: String) -> void:
 
 	_env = saved_env
 	_narrowed = saved_narrowed
+	_killed_by = saved_killed
 	_fresh = saved_fresh
 	_inferred = saved_inferred
 	_fixed = saved_fixed
@@ -414,7 +432,8 @@ func _walk_stmt(s) -> bool:
 			if _gate_types and a.op == "=" and not retype else null
 		_kill_target(a.target, _state_of(a.value) if a.op == "=" else -1)
 		if retype:
-			_retype_local((a.target as GateAST._Ident).name, new_t)
+			_retype_local((a.target as GateAST._Ident).name,
+				_carry_nullable((a.target as GateAST._Ident).name, new_t, a.value))
 			if a.op == "=":
 				_note_joined((a.target as GateAST._Ident).name, a.value)
 		if target_t != null and GateChecker.is_gate_only_type(target_t) \
@@ -517,7 +536,9 @@ func _walk_stmt(s) -> bool:
 			_kill_target(t)
 			if t is GateAST._Ident and not ma.declares \
 				and _follows_assignments((t as GateAST._Ident).name):
-				_retype_local((t as GateAST._Ident).name, value_types[i])
+				_retype_local((t as GateAST._Ident).name, _carry_nullable(
+					(t as GateAST._Ident).name, value_types[i],
+					ma.values[i] if paired else null))
 			if p != "" and _tracked(t):
 				_env[p] = _state_of(ma.values[i]) if paired else _S.MAYBE
 			if not _accessor(t).is_empty():
@@ -822,7 +843,18 @@ const MAX_LOOP_PASSES_CAP := 24
 
 ## The loop-head state that holds on every pass. If it does not settle in time,
 ## every narrowing is dropped.
+const MAX_LOOP_NEST := 8
+
+
 func _loop_fixpoint(entry: Array, cond, body: Array) -> Array:
+	if _loop_depth >= MAX_LOOP_NEST:
+		var wide: Array = _copy_state(entry)
+		for wk in (wide[0] as Dictionary):
+			(wide[0] as Dictionary)[wk] = _S.MAYBE
+		(wide[1] as Dictionary).clear()
+		(wide[2] as Dictionary).clear()
+		return wide
+	_loop_depth += 1
 	var cur: Array = _copy_state(entry)
 	_quiet += 1
 	_break_envs.append([])   # a break here leaves this loop, not the one around it
@@ -855,6 +887,7 @@ func _loop_fixpoint(entry: Array, cond, body: Array) -> Array:
 	_break_envs.pop_back()
 	_continue_envs.pop_back()
 	_quiet -= 1
+	_loop_depth -= 1
 	if not settled:
 		for k in moving:
 			cur[0][k] = _S.MAYBE
@@ -876,6 +909,12 @@ func _env_diff(a: Dictionary, b: Dictionary) -> Dictionary:
 	return out
 
 
+func _always_true(cond) -> bool:
+	return cond == null or (cond is GateAST._Literal
+		and (cond as GateAST._Literal).kind == "bool"
+		and (cond as GateAST._Literal).raw == "true")
+
+
 func _walk_while(w: GateAST._WhileStmt) -> void:
 	var entry: Array = _state_copy()
 	var stable: Array = _loop_fixpoint(entry, w.cond, w.body)
@@ -886,7 +925,12 @@ func _walk_while(w: GateAST._WhileStmt) -> void:
 	_break_envs.append([])
 	_continue_envs.append([])
 	_walk_block(w.body)
-	var out: Array = _join_state(_state_copy(), _narrow_state(tested, w.cond, false))
+	var out: Array = _state_copy()
+	if not _always_true(w.cond):
+		out = _join_state(_narrow_step(out, w.cond, false),
+			_narrow_state(tested, w.cond, false))
+	elif not (_break_envs[-1] as Array).is_empty():
+		out = _break_envs[-1][0]
 	for be2 in _break_envs[-1]:
 		out = _join_state(out, be2)
 	_set_state(out)
@@ -1134,12 +1178,13 @@ func _is_wildcard(patterns: Array) -> bool:
 
 
 func _state_copy() -> Array:
-	return [_env.duplicate(), _narrowed.duplicate(), _inferred.duplicate()]
+	return [_env.duplicate(), _narrowed.duplicate(), _inferred.duplicate(),
+		_killed_by.duplicate()]
 
 
 func _copy_state(st: Array) -> Array:
 	return [(st[0] as Dictionary).duplicate(), (st[1] as Dictionary).duplicate(),
-		(st[2] as Dictionary).duplicate()]
+		(st[2] as Dictionary).duplicate(), (st[3] as Dictionary).duplicate()]
 
 
 func _set_state(st: Array) -> void:
@@ -1152,10 +1197,12 @@ func _set_state(st: Array) -> void:
 	for n2 in nxt:
 		_locals[n2] = nxt[n2]
 	_inferred = nxt
+	_killed_by = st[3]
 
 
 func _join_state(a: Array, b: Array) -> Array:
-	return [_join(a[0], b[0]), _join_types(a[1], b[1]), _join_inferred(a[2], b[2])]
+	return [_join(a[0], b[0]), _join_types(a[1], b[1]), _join_inferred(a[2], b[2]),
+		_join_killed(a[3], b[3])]
 
 
 func _drop_killed(into: Array, before: Array, after: Array) -> void:
@@ -1174,7 +1221,7 @@ func _drop_killed(into: Array, before: Array, after: Array) -> void:
 func _replay_kills(e) -> void:
 	if (_env.is_empty() and _narrowed.is_empty()) or not _may_kill(e, 0):
 		return
-	var live: Array = [_env, _narrowed, _inferred]
+	var live: Array = [_env, _narrowed, _inferred, _killed_by]
 	var before: Array = _state_copy()
 	_set_state(_copy_state(before))
 	_quiet += 1
@@ -1272,20 +1319,20 @@ func _union_of(types: Array) -> GateAST._TypeRef:
 
 
 func _narrow_state(st: Array, cond, truth: bool) -> Array:
-	var saved: Array = [_env, _narrowed, _inferred]
+	var saved: Array = [_env, _narrowed, _inferred, _killed_by]
 	_set_state(_copy_state(st))
 	_apply_narrow(_env, cond, truth)
-	var out: Array = [_env, _narrowed, _inferred]
+	var out: Array = [_env, _narrowed, _inferred, _killed_by]
 	_set_state(saved)
 	return out
 
 
 func _narrow_step(st: Array, term, truth: bool) -> Array:
-	var saved: Array = [_env, _narrowed, _inferred]
+	var saved: Array = [_env, _narrowed, _inferred, _killed_by]
 	_set_state(_copy_state(st))
 	_replay_kills(term)
 	_apply_narrow(_env, term, truth)
-	var out: Array = [_env, _narrowed, _inferred]
+	var out: Array = [_env, _narrowed, _inferred, _killed_by]
 	_set_state(saved)
 	return out
 
@@ -1320,7 +1367,7 @@ func _apply_narrow(env: Dictionary, cond, truth: bool) -> void:
 				operand = b.right
 			if operand != null:
 				var path: String = _path_of(operand)
-				if path != "" and _tracked(operand):
+				if path != "" and _narrowable_state(operand, path):
 					env[path] = _S.NOTNULL if ((b.op == "!=") == truth) else _S.NULL
 			return
 		return
@@ -1329,7 +1376,8 @@ func _apply_narrow(env: Dictionary, cond, truth: bool) -> void:
 		var ie: GateAST._IsExpr = cond
 		var ip: String = _path_of(ie.operand)
 		if ip != "" and (truth != ie.negated):
-			if _tracked(ie.operand):
+			if ie.type != null and not ie.type.nullable \
+				and _narrowable_state(ie.operand, ip):
 				env[ip] = _S.NOTNULL
 			_narrow_to(ip, ie.operand, ie.type)
 		elif ip != "" and _gate_types:
@@ -1340,12 +1388,12 @@ func _apply_narrow(env: Dictionary, cond, truth: bool) -> void:
 		var cc: GateAST._Call = cond
 		if cc.callee is GateAST._Ident and (cc.callee as GateAST._Ident).name == "is_instance_valid" and cc.args.size() == 1:
 			var ip2: String = _path_of(cc.args[0])
-			if ip2 != "" and _tracked(cc.args[0]):
+			if ip2 != "" and _narrowable_state(cc.args[0], ip2):
 				env[ip2] = _S.NOTNULL if truth else _S.MAYBE
 			return
 
 	var p: String = _path_of(cond)
-	if p != "" and _tracked(cond):
+	if p != "" and _narrowable_state(cond, p):
 		env[p] = _S.NOTNULL if truth else _S.NULL
 
 
@@ -1392,9 +1440,15 @@ func _narrow_out(path: String, operand, t: GateAST._TypeRef) -> void:
 	_narrowed[path] = out
 
 
+func _narrowable_state(e, path: String) -> bool:
+	return _tracked(e) and not _computed_path(path)
+
+
 ## Only a path whose every writer we can see may narrow. A static var can be
 ## written from any class.
 func _narrowable(path: String) -> bool:
+	if _computed_path(path):
+		return false
 	var segs: PackedStringArray = path.split(".")
 	var root: String = segs[0].split("[")[0]
 	if root == "self":
@@ -2680,11 +2734,30 @@ func _check_union_member(m: GateAST._Member) -> void:
 				+ "method under a name the others do not use. Test first: `if %s is %s:`"
 					% [shown if shown != "" else "x", GateTypeCompat.describe(odd)])
 		return
+	var opaque: String = _union_builtin_member(t)
+	if opaque != "":
+		_err("%s is %s; narrow it with `is` before using its members" % [desc, t.describe()],
+			m.line, m.col,
+			("'%s' is a built-in type, and GATE cannot see what members a built-in has, " % opaque
+			+ "so `.%s` is neither confirmed nor refused here - it is simply unknown. " % m.name
+			+ "Test first: `if %s is %s:`" % [shown if shown != "" else "x", opaque]))
+		return
 	_err("%s is %s; narrow it with `is` before using its members" % [desc, t.describe()],
 		m.line, m.col,
 		"`.%s` is not on every type in the union. Test first: `if %s is %s:`"
 			% [m.name, shown if shown != "" else "x",
 				GateTypeCompat.describe(t.union_members[0])])
+
+
+func _union_builtin_member(t: GateAST._TypeRef) -> String:
+	for um in t.union_members:
+		var mt: GateAST._TypeRef = um
+		if mt.is_union() or mt.is_tuple() or mt.array_depth > 0 or mt.is_dict():
+			continue
+		var cls: String = GateTypes.canonical(mt.name)
+		if GateTypes.BUILTIN.has(cls) or GateTypeCompat.PACKED_ARRAYS.has(cls):
+			return cls
+	return ""
 
 
 func _every_member_has(t: GateAST._TypeRef, name: String) -> bool:
@@ -2906,6 +2979,7 @@ func _check_expr(e) -> void:
 func _check_lambda(lam: GateAST._Lambda) -> void:
 	var saved_env: Dictionary = _env
 	var saved_narrowed: Dictionary = _narrowed
+	var saved_killed: Dictionary = _killed_by
 	var saved_locals: Dictionary = _locals.duplicate()
 	var saved_names: Dictionary = _local_names.duplicate()
 	var saved_ret: GateAST._TypeRef = _ret
@@ -2943,6 +3017,7 @@ func _check_lambda(lam: GateAST._Lambda) -> void:
 		_check_expr(lam.expr_body)
 	_env = saved_env
 	_narrowed = saved_narrowed
+	_killed_by = saved_killed
 	_fresh = saved_fresh
 	_inferred = saved_inferred
 	_fixed = saved_fixed
@@ -3032,17 +3107,18 @@ func _check_value_operands(b: GateAST._Binary) -> void:
 func _report_deref(target, line: int, col: int, access: String) -> void:
 	if (target is GateAST._Member and (target as GateAST._Member).safe) \
 		or (target is GateAST._Index and (target as GateAST._Index).safe):
-		var op: String = "?[...]"
+		if _safe_access_nullness(target) == _S.NOTNULL:
+			return
+		var op: String = ""
 		if target is GateAST._Member:
 			op = "?." + (target as GateAST._Member).name
-		var safe_access: String = "?" + access
-		if access.begins_with("."):
-			safe_access = "?" + access
+		else:
+			op = "?[%s]" % _expr_src((target as GateAST._Index).index)
 		_err("'%s' yields null when its left side is null, so '%s' is unchecked"
 				% [op, access],
 			line, col,
-			"keep the chain safe with `%s%s`, or use `??` to supply a fallback first"
-				% [op, safe_access])
+			"keep the chain safe with `%s?%s`, or use `??` to supply a fallback first"
+				% [op, access])
 		return
 
 	if target is GateAST._Call:
@@ -3083,6 +3159,20 @@ func _report_deref(target, line: int, col: int, access: String) -> void:
 			"the `assert(%s != null)` above does not count: Godot strips assert() " % path
 			+ "from release builds, so an exported game reaches this line with '%s' " % path
 			+ "still null. Use `if %s == null: return`, or `%s?%s`." % [path, path, access])
+	elif _computed_path(path):
+		_err("'%s' may be null; '%s%s' is unchecked" % [path, path, access],
+			line, col,
+			"'%s' is computed by a getter, so every read can answer differently and " % path
+			+ "a check on one read says nothing about the next. Read it into a local "
+			+ "first and test that, or write `%s?%s`." % [path, access])
+	elif _killed_by.has(path) and int((_killed_by[path] as Dictionary)["line"]) <= line:
+		var kb: Dictionary = _killed_by[path]
+		_err("'%s' may be null; '%s%s' is unchecked" % [path, path, access],
+			line, col,
+			"a check above does not reach here: `%s()` on line %d may assign '%s', so "
+			% [kb["what"], kb["line"], path]
+			+ "GATE stops trusting the guard past that call. Read it into a local before "
+			+ "the call and use that, check it again, or write `%s?%s`." % [path, access])
 	else:
 		_err("'%s' may be null; '%s%s' is unchecked" % [path, path, access],
 			line, col,
@@ -3132,7 +3222,28 @@ func _each_node(node, visit: Callable) -> void:
 			_each_node(v, visit)
 
 
+## Which call dropped a guard, recorded for the message only. Any path that is known
+## not-null before the call and is not after it was invalidated by that call's effects.
 func _apply_call_effects(c: GateAST._Call) -> void:
+	if _env.is_empty() and _narrowed.is_empty():
+		return
+	var before: Array = []
+	for k in _env:
+		if _env[k] == _S.NOTNULL:
+			before.append(k)
+			_killed_by.erase(k)
+	_apply_call_effects_inner(c)
+	if before.is_empty():
+		return
+	var what: String = String(_resolve_callee(c)["name"])
+	if what == "":
+		return
+	for k2 in before:
+		if _state(String(k2)) != _S.NOTNULL:
+			_killed_by[k2] = {"what": what, "line": c.line}
+
+
+func _apply_call_effects_inner(c: GateAST._Call) -> void:
 	if _env.is_empty() and _narrowed.is_empty():
 		return   # nothing is tracked, so there is nothing a call could invalidate
 	var r: Dictionary = _resolve_callee(c)

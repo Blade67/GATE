@@ -1,5 +1,164 @@
 # Changelog
 
+## 1.3.0 - 2026-11-29
+
+Mostly a fix release, with one new spelling. The reason it is this large is worth saying
+plainly: a user-report audit found four real bugs, and then three rounds of deliberate
+hunting - going after the compiler's core, then the editor layer, the build cache, the
+sourcemap, the diagnostics, the preprocessor and the test suite itself - found close to a
+hundred more that nobody had reported and that every stage of the suite had passed over.
+
+The worst of them were silent wrong values: output that compiled, loaded, ran, and gave a
+different answer than the same source does under Godot. Two distinct types could share one
+generated class and one body would quietly replace the other. A trait's fields could shift
+a struct's positional constructor. The same declaration could be emitted as `Vector2i` in
+one file and `Vector3i` in another, in the same build. An interface was satisfied by a
+member with the wrong type, or by a `var`, or by a `signal`, and `is I` then answered true.
+
+The second worst were silent rejections: `ok`, zero errors, and output Godot refuses to
+load. Those are listed separately below, because they are the class this release spent the
+most effort on.
+
+### Added
+
+- **Chained comparison.** `0 < hp < 100` means `0 < hp and hp < 100`, and the shared
+  operand is read once, so `0 < roll() < 10` rolls once. It is lowered only where GDScript
+  could not have meant something else: `(0 < hp) < 100` compares a bool with an int, which
+  Godot refuses, so there is nothing to lose. Where GDScript's own reading is legal it is
+  left alone - `a < b < c` on three bools stays as written, and `==` and `!=` never chain,
+  because `(a == b) == c` is legal whatever the types.
+
+  A type that overloads the operator is a third case. The chain is built from the operator
+  itself and would never reach an overload, so it is not lowered there either - and where
+  the reading that remains cannot work, because `operator <` returns `bool` and the chain
+  would then compare a bool with your type, GATE now refuses it with an error naming the
+  chain instead of leaving Godot to reject the output. An `operator <` that returns the
+  type itself still chains, calling the overload twice, because there the second comparison
+  has a meaning.
+
+### Changed
+
+- **The interface marker is a method.** A class implementing an interface used to carry
+  `const __gate_impl := [...]` listing the interfaces by name; it now carries one empty
+  `__gate_impl_<Iface>` method per interface, so `is I` is a method lookup rather than a
+  search through a constant. Generated output only - nothing in a `.gate` changes.
+- **`namespace` and `trait` cannot be used as ordinary names, and the other four can.**
+  Measured against Godot 4.7.2 rather than assumed: it reserves exactly those two of the
+  words GATE adds, while `struct`, `interface`, `requires` and `implements` all load as
+  identifiers and keep working, so a project already using one of them as a variable is
+  unaffected. The two Godot does reserve now get a diagnostic where before they compiled
+  and produced output Godot refuses.
+- **Conformance compares the whole signature**, not a member's name and parameter count.
+- **The project index reads the preprocessed source**, the way a compile always did, and
+  takes the same `defines`. This affects files using `@if` only.
+- **A deeply nested loop is widened instead of iterated to a fixpoint** by the null
+  analysis. It is the conservative direction - a false positive is possible, a missed null
+  is not - and 22 nested loops went from about 130 s to about 22 s. The threshold is
+  deliberately not lower: widening at three or four levels would reach ordinary nested grid
+  loops, and trading a slow file for false positives is a bad deal.
+
+### Fixed
+
+Output that was wrong rather than refused:
+
+- **A generic named only in a declaration was never recorded as used**, so across files its
+  instantiation was never emitted at all. Within one file this was invisible, because the
+  emitter holds the declaration and instantiates on demand. Reported by `toannth` in #14,
+  which had been closed on an incorrect premise.
+- **Four generic mangling collisions**, where two distinct types mangled to the same
+  generated class name and one body replaced the other.
+- **A trait's fields shifted a struct's positional constructor** and the component order of
+  a struct packed into a Vector.
+- **The project index parsed raw source while the compile preprocessed it**, so the two
+  disagreed about every file using `@if` - one `Pair(7, 8)` emitted `Vector2i` and another
+  `Vector3i`, from the same declaration, in the same build.
+- **`x == y` over arrays of structs compared by identity** while `x[0] == needle` compared
+  by value.
+- **Interface conformance checked a member's name and arity and nothing else**, so a wrong
+  parameter type, a wrong return type, a `static`, a `var` or a `signal` satisfied an
+  interface method - and `is I` then answered true.
+- **A struct lowered into a Vector answered `is I` with `false`** for an interface it
+  implements.
+- A generic function declared beside a plain one of the same name emitted a call to a
+  function nobody had written.
+
+Output Godot refused to load, reported as success:
+
+- **A chained comparison on a type overloading the operator**, now an error - see Added.
+- **`namespace` or `trait` used as an identifier**, now a diagnostic - see Changed.
+- **A cross-file `@soa` array reached through an instance** escaped its own documented
+  compile error.
+- **102 or more nested arrow lambdas reported `ok` with zero diagnostics** while emitting
+  source truncated at the point the parser's recursion died. Lambda nesting has its own cap
+  now, because the expression-depth cap could never fire for a block-bodied lambda: it
+  costs far more parser frames per level, and the VM stack died first.
+
+Crashes, hangs and the engine's log:
+
+- **A segfault, exit 139, with no GDScript error and nothing in the log.** `GDScript.reload()`
+  was handed source preloading a path that Godot still had in its ResourceCache and that was
+  already gone from disk, and 4.7.2 faults natively inside `reload()`. All four reload sites
+  are guarded now, narrowed to cached-and-absent so Godot keeps reporting the merely absent
+  case as it always did.
+- **A self-instantiating generic hung the compiler.**
+- **Every command-line build printed `Can't retrieve singleton 'EditorInterface' outside of
+  editor.`**, and then a null dereference from calling through what that returns. Two
+  functions did it; `Engine.has_singleton` is true under `--headless --script` while
+  `get_singleton` prints that line on its own account before handing back null, so the call
+  has to be avoided rather than checked.
+
+Diagnostics that named the wrong thing:
+
+- **A build failure blamed GATE for causes GATE had already worked out.** A file whose
+  output loads a script Godot holds in memory but no longer has on disk is now told exactly
+  that, and told to restart Godot; a file that breaks over a name two files declare at
+  their top level is told which name, immediately rather than after a generic apology.
+- **The union-member error claimed `.length` was absent from a union of `str` and `sname`**
+  when both have it. Narrowing is still required there and that has not changed.
+- **The depth-cap errors said 48 where 47 is the last allowed.**
+- A generic function called with no type arguments got no diagnostic, though the semantics
+  were documented and correct.
+
+Comments:
+
+- **An own-line comment immediately above an `elif` was dropped** when that `elif`'s
+  condition was a parenthesised group spanning more than one line. `elif` and `else` are
+  not statements, so the emitter has to ask for the comments above them explicitly, and it
+  was asking about the *condition's* line - which a multi-line parenthesised condition
+  dates a line or more inside the parentheses, where the line above holds `elif (` rather
+  than a comment. It asks about the keyword's own line now. 1.2.0 lost the comment above a
+  plain `elif` and a plain `else` as well; both of those were already fixed earlier in this
+  release, and this was the last of the three.
+
+  A comment written on a **line continuation**, between a `\` and the rest of the
+  statement, is still dropped, and that is accepted rather than pending: it sits
+  mid-expression, so there is no statement boundary to put it back at, which is the same
+  reason a comment inside grouping parentheses cannot be carried. It is now listed with
+  that case under Known limitations, and the comment oracle no longer reports it as a loss.
+
+Editor and debugger:
+
+- **Breakpoints were refused on 17% of mapped lines.**
+- **`self` resolved to the file's own script at every depth**, so inside a nested class
+  completion offered the file's top-level declarations and hid the class's own members.
+- The outline and hover named an operator overload by its generated symbol rather than
+  `operator +`, and a hover printed the signature twice.
+
+### Verification
+
+The suite is 29 stages and all of them pass on the tree this release was cut from. Three of
+those stages are new, and the reason they exist is the most useful thing this round found:
+an audit of the harness showed that **two stages had been reporting OK having executed zero
+cases**, because a filter variable was inherited by child processes; that every value oracle
+compared `str()`, so `Array` and `Array[int]` looked identical to it; and that the
+fixed-point oracle was asymmetric about comments, so duplicating one broke it while deleting
+one *was* a fixed point. A filtered run now refuses to print a success token at all, and
+every stage carries a floor on the number of cases it must actually execute.
+
+The newest fixes are mutation-tested: each guard was removed in turn to confirm the test
+that is supposed to catch it fails, and fails alone. That exercise also caught a weak test
+of our own, which had been passing an assertion over an empty string.
+
 ## 1.2.0 - 2026-09-29
 
 Comments are carried into the generated `.gd` now, `##` docs included, so a class

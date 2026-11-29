@@ -289,14 +289,30 @@ static func _declaration_markdown(target: String, line: int, word: String,
 		return ""
 	var out: String = "```gate\n" + written + "\n```"
 	var described: String = _type_markdown(file, target, line, word)
-	# A function's declaration and its signature are the same text, give or take
-	# the colon that opens the body, so printing both prints it twice. For a
-	# `var` the second line is its type, and is worth having.
-	if described != "" and described != written.trim_suffix(":"):
+	# A declaration's written line usually already carries the whole of what a
+	# re-render would say, and then printing both prints it twice. The comparison
+	# ignores spacing, because that is the only thing the two can differ in while
+	# still saying the same thing. What survives is the case the second line is
+	# actually for: a signature wrapped over several lines, where the written line
+	# alone is a fragment.
+	if described != "" and not _covered(described, written):
 		out += "\n\n`" + described + "`"
 	if target != current:
 		out += "\n\nDeclared in `" + target + "`."
 	return out
+
+
+## Whether the written line already says everything the re-render does, spacing
+## aside.
+static func _covered(described: String, written: String) -> bool:
+	if not (described.contains("(") or described.begins_with("class ")
+			or described.begins_with("func ")):
+		return _tight(written.trim_suffix(":")) == _tight(described)
+	return _tight(written.trim_suffix(":")).contains(_tight(described))
+
+
+static func _tight(text: String) -> String:
+	return text.replace(" ", "").replace("\t", "")
 
 
 ## The type the declaration on `line` declares, from the AST rather than from the
@@ -378,9 +394,18 @@ static func describe(node: Object) -> String:
 		return "enum %s" % (node as GateAST._EnumDecl).name
 	if node is GateAST._ClassDecl:
 		var declared: GateAST._ClassDecl = node
-		var head: String = "%s %s" % [declared.form, declared.name]
+		var head: String = ""
+		if declared.is_global:
+			head += "@global "
+		if declared.is_abstract:
+			head += "abstract "
+		head += "%s %s%s" % [declared.form, declared.name,
+			_describe_generics(declared.generic_params)]
 		if declared.extends_type != null:
 			head += " extends %s" % declared.extends_type.describe()
+		head += _describe_names("implements", declared.implements)
+		head += _describe_names("with", declared.traits)
+		head += _describe_names("requires", declared.requires)
 		return head
 	if node is GateAST._TypeAliasDecl:
 		var alias: GateAST._TypeAliasDecl = node
@@ -389,14 +414,85 @@ static func describe(node: Object) -> String:
 	return ""
 
 
+## A parameter list as the file writes it: `...rest` keeps its dots, a default keeps
+## its value, and `:=` stays `:=`. Dropping any of them describes a function that
+## is not the one declared - a lost `...` reads as an ordinary second parameter,
+## and a lost default reads as a required argument.
+##
+## A default this cannot read back off the AST is written `...` rather than left
+## off, so the signature still says there is one. That is the one lossy case left.
 static func _describe_params(params: Array) -> String:
 	var out: PackedStringArray = PackedStringArray()
 	for item in params:
 		var parameter: GateAST._Param = item
+		var text: String = ("..." if parameter.is_rest else "") + parameter.name
 		if parameter.type != null:
-			out.append("%s: %s" % [parameter.name, parameter.type.describe()])
-		else:
-			out.append(parameter.name)
+			text += ": %s" % parameter.type.describe()
+		if parameter.default != null:
+			text += (" := " if parameter.inferred else " = ") + _written(parameter.default)
+		out.append(text)
+	return ", ".join(out)
+
+
+static func _describe_generics(names: Array) -> String:
+	if names.is_empty():
+		return ""
+	var out: PackedStringArray = PackedStringArray()
+	for name in names:
+		out.append(String(name))
+	return "<" + ", ".join(out) + ">"
+
+
+static func _describe_names(keyword: String, names: Array) -> String:
+	if names.is_empty():
+		return ""
+	var out: PackedStringArray = PackedStringArray()
+	for name in names:
+		out.append(String(name))
+	return " %s %s" % [keyword, ", ".join(out)]
+
+
+## A default argument as the file writes it, or `...` for an expression this does
+## not render. Only the shapes a default is actually written in are covered.
+static func _written(value: Variant) -> String:
+	if value == null:
+		return ""
+	if value is GateAST._Literal:
+		return (value as GateAST._Literal).raw
+	if value is GateAST._Ident:
+		return (value as GateAST._Ident).name
+	if value is GateAST._SelfExpr:
+		return "self"
+	if value is GateAST._Member:
+		var member: GateAST._Member = value
+		return "%s.%s" % [_written(member.target), member.name]
+	if value is GateAST._Index:
+		var indexed: GateAST._Index = value
+		return "%s[%s]" % [_written(indexed.target), _written(indexed.index)]
+	if value is GateAST._Unary:
+		var unary: GateAST._Unary = value
+		return "%s%s" % [unary.op, _written(unary.operand)]
+	if value is GateAST._Binary:
+		var binary: GateAST._Binary = value
+		return "%s %s %s" % [_written(binary.left), binary.op, _written(binary.right)]
+	if value is GateAST._ArrayLit:
+		return "[%s]" % _written_all((value as GateAST._ArrayLit).elements)
+	if value is GateAST._DictLit:
+		var pairs: PackedStringArray = PackedStringArray()
+		var dict: GateAST._DictLit = value
+		for i in dict.keys.size():
+			pairs.append("%s: %s" % [_written(dict.keys[i]), _written(dict.values[i])])
+		return "{%s}" % ", ".join(pairs)
+	if value is GateAST._Call:
+		var call: GateAST._Call = value
+		return "%s(%s)" % [_written(call.callee), _written_all(call.args)]
+	return "..."
+
+
+static func _written_all(values: Array) -> String:
+	var out: PackedStringArray = PackedStringArray()
+	for value in values:
+		out.append(_written(value))
 	return ", ".join(out)
 
 
@@ -474,11 +570,32 @@ static func _operator_name(method: GateAST._FuncDecl) -> String:
 	return "operator " + method.operator_symbol
 
 
-## A function's heading, as the line that declares it opens.
+## A function's heading, as the line that declares it opens: every modifier it
+## carries, then `func` and the name, then its own generic parameters.
+##
+## The modifiers are in the order the parser reads them. It accepts them in any
+## order, so a file that writes them in another one gets a heading that says the
+## same thing in different words, and the hover then prints it as a second line.
 static func _heading_of(method: GateAST._FuncDecl) -> String:
+	var words: PackedStringArray = PackedStringArray()
+	if method.visibility != "":
+		words.append(method.visibility)
+	if method.is_static:
+		words.append("static")
+	if method.is_abstract:
+		words.append("abstract")
+	if method.is_virtual:
+		words.append("virtual")
+	if method.is_override:
+		words.append("override")
+	if method.is_final:
+		words.append("final")
 	if method.is_operator:
-		return _operator_name(method)
-	return "func " + method.name
+		words.append(_operator_name(method))
+		return " ".join(words)
+	words.append("func")
+	words.append(method.name + _describe_generics(method.generic_params))
+	return " ".join(words)
 
 
 static func _class_kind(form: String) -> int:
@@ -514,15 +631,45 @@ static func _entry(name: String, kind: int, node: GateAST._ASTNode,
 	return entry
 
 
+## An operator overload is named `operator +`, with one space, and the file may
+## write `operator+` or `operator  -  `. Searching for the canonical spelling then
+## finds nothing and the range collapses, so clicking the outline entry parks the
+## caret at the start of the line instead of on the name.
+const OPERATOR: String = "operator "
+
+
 static func _name_span(lines: PackedStringArray, line: int, name: String, from_col: int,
 		whole: Dictionary, encoding: String) -> Dictionary:
 	var col: int = _word_column(lines, line, name, from_col)
+	var length: int = name.length()
+	if col <= 0 and name.begins_with(OPERATOR):
+		var found: Array = _operator_span(lines, line,
+			name.substr(OPERATOR.length()), from_col)
+		if not found.is_empty():
+			col = int(found[0])
+			length = int(found[1])
 	if col <= 0:
 		return {"start": whole["start"], "end": whole["start"]}
 	return {
 		"start": _Positions.from_gate(lines, line, col, encoding),
-		"end": _Positions.from_gate(lines, line, col + name.length(), encoding),
+		"end": _Positions.from_gate(lines, line, col + length, encoding),
 	}
+
+
+## `operator` and the symbol after it, however much space is between them, as
+## `[column, length]`, or `[]`.
+static func _operator_span(lines: PackedStringArray, line: int, symbol: String,
+		from_col: int) -> Array:
+	var col: int = _word_column(lines, line, "operator", from_col)
+	if col <= 0 or symbol == "" or line < 1 or line > lines.size():
+		return []
+	var text: String = lines[line - 1]
+	var at: int = col - 1 + 8
+	while at < text.length() and text[at] == " ":
+		at += 1
+	if text.substr(at, symbol.length()) != symbol:
+		return []
+	return [col, at + symbol.length() - (col - 1)]
 
 
 static func _line_length(lines: PackedStringArray, line: int) -> int:

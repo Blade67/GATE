@@ -392,7 +392,7 @@ class _ClassDecl extends _Stmt:
 class _IfStmt extends _Stmt:
 	var cond: _Expr = null
 	var then_body: Array = []
-	var elifs: Array = []              ## Array[[_Expr, Array]]
+	var elifs: Array = []              ## Array[[_Expr, Array, int]] - cond, body, `elif` line
 	var else_body: Array = []
 	var else_line: int = 0                 ## the `else` keyword's own line
 

@@ -54,7 +54,7 @@ func set_source(src: String) -> void:
 			if t.begins_with("#"):
 				j -= 1
 				continue
-			if _is_annotation_only_line(t):
+			if _is_annotation_line_above(t):
 				j -= 1
 				continue
 			break
@@ -89,15 +89,9 @@ static func _after_annotation(t: String) -> int:
 	return i
 
 
-static func _is_annotation_only_line(t: String) -> bool:
-	if not t.begins_with("@"):
-		return false
-	return t.substr(_after_annotation(t)).strip_edges() == ""
-
-
-## The same, but a trailing comment does not disqualify the line: `@warning_ignore(...)
-## # why` above a `##` block is still the declaration's own annotation, and stopping
-## there orphaned the whole doc block on the second compile.
+## A line holding an annotation and nothing else, a trailing comment allowed:
+## `@warning_ignore(...) # why` above a `##` block is still the declaration's own
+## annotation, and stopping there orphaned the whole doc block on the second compile.
 static func _is_annotation_line_above(t: String) -> bool:
 	if not t.begins_with("@"):
 		return false
@@ -354,7 +348,7 @@ func _blank_line(src_line: int) -> void:
 func _code_emitted() -> bool:
 	for l in _out:
 		var t: String = String(l).strip_edges()
-		if t != "" and not t.begins_with("#") and not _is_annotation_only_line(t):
+		if t != "" and not t.begins_with("#") and not _is_annotation_line_above(t):
 			return true
 	return false
 
@@ -428,6 +422,7 @@ var _erased_types: Dictionary = {}      ## interface/trait names, which have no 
 
 var _extern_origin: Dictionary = {}   ## declared name -> origin .gate path
 var _extern_generics: Dictionary = {} ## generic name -> origin .gate path
+var _global_generics: Dictionary = {} ## those of them declared @global
 var _used_origins: Dictionary = {}    ## origin .gate path -> const alias
 var _self_path: String = ""       ## the file being compiled, which needs no preload
 var _local_types: Dictionary = {}     ## type names this module declares itself
@@ -653,6 +648,7 @@ func _emit_init_helper(at: int = 0) -> void:
 	_indent = at + 1
 	_line("return o", 1)
 	_indent = saved
+	_blank_line(1)
 
 
 ## At the current indent: an inner class cannot call its module's static functions,
@@ -666,9 +662,9 @@ func _emit_iface_helper() -> void:
 	_indent = saved + 2
 	_line("return false", 1)
 	_indent = saved + 1
-	_line("var m = o.get(\"__gate_impl\")", 1)
-	_line("return m != null and iface in m", 1)
+	_line("return o.has_method(\"__gate_impl_\" + iface)", 1)
 	_indent = saved
+	_blank_line(1)
 
 
 func _want_iface_helper() -> void:

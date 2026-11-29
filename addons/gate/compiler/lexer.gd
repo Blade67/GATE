@@ -42,6 +42,25 @@ const CONTEXTUAL_KEYWORDS := {"match": true, "when": true, "abstract": true}
 static func is_contextual_keyword(v: String) -> bool:
 	return CONTEXTUAL_KEYWORDS.has(v)
 
+const UNCLOSED := "unclosed"
+
+
+static func describe(t: _Token) -> String:
+	if t.type == _T.NEWLINE:
+		return "the end of the line"
+	if t.type == _T.INDENT:
+		return "an indented line"
+	if t.type == _T.DEDENT:
+		return "the end of the block"
+	if t.type == _T.EOF:
+		return "the end of the file"
+	if t.type == _T.COMMENT:
+		return "a comment"
+	return "'%s'" % t.value
+
+const CLOSER_OF := {"(": ")", "[": "]", "{": "}", "?[": "]"}
+
+
 const OPS3 := ["**=", "<<=", ">>=", "..."]
 const OPS2 := [
 	"==", "!=", "<=", ">=", "->", "=>", ":=", "+=", "-=", "*=", "/=", "%=",
@@ -83,6 +102,7 @@ var _line_start: int = 0
 var _indents: Array[int] = [0]
 var _indent_char: String = ""
 var _depth: int = 0
+var _opens: Array[_Token] = []
 
 
 func _col() -> int:
@@ -112,6 +132,7 @@ func tokenize(src: String, diags: GateDiagnostics, first_line: int = 1) -> Array
 	_indents = [0]
 	_indent_char = ""
 	_depth = 0
+	_opens = []
 
 	var at_line_start: bool = true
 
@@ -203,11 +224,21 @@ func tokenize(src: String, diags: GateDiagnostics, first_line: int = 1) -> Array
 		if _is_word_start(c):
 			_lex_word()
 			continue
+		if c.unicode_at(0) >= 0x80:
+			_bad_char(c)
+			continue
 		_lex_operator()
 
-	if _depth != 0:
-		diagnostics.error("unbalanced brackets at end of file", _line, _col(),
-			"a '(', '[' or '{' was never closed")
+	if not _opens.is_empty():
+		var first: _Token = _opens[0]
+		for o in _opens:
+			o.extra = UNCLOSED
+		var hint: String = ("everything after it reads as part of the same line, so the rest "
+			+ "of the file cannot parse: add the matching '%s'") % CLOSER_OF[first.value]
+		if _opens.size() > 1:
+			hint += ", and the %d others still open" % (_opens.size() - 1)
+		diagnostics.error("the '%s' opened here is never closed" % first.value,
+			first.line, first.col, hint)
 	_push(_T.NEWLINE, "")
 	while _indents.size() > 1:
 		_indents.pop_back()
@@ -442,25 +473,60 @@ func _lex_operator() -> void:
 	var line: int = _line
 	var col: int = _col()
 	var c: String = _src[_i]
-	if c == "(" or c == "[" or c == "{":
+	var two_ahead: String = _src.substr(_i, 2) if _i + 1 < _n else ""
+	var opens: bool = c == "(" or c == "[" or c == "{" or two_ahead == "?["
+	if opens:
 		_depth += 1
 	elif c == ")" or c == "]" or c == "}":
 		_depth = maxi(0, _depth - 1)
+		if not _opens.is_empty():
+			_opens.pop_back()
 
+	var tok: _Token = null
 	if _i + 2 < _n:
 		var three: String = _src.substr(_i, 3)
 		if three in OPS3:
 			_i += 3
-			_push(_T.OP, three, line, col)
-			return
-	if _i + 1 < _n:
+			tok = _push(_T.OP, three, line, col)
+	if tok == null and _i + 1 < _n:
 		var two: String = _src.substr(_i, 2)
 		if two in OPS2:
 			_i += 2
-			_push(_T.OP, two, line, col)
-			return
+			tok = _push(_T.OP, two, line, col)
+	if tok == null:
+		_i += 1
+		tok = _push(_T.OP, c, line, col)
+	if opens:
+		_opens.append(tok)
+
+
+const UNICODE_SPACES := [0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000]
+
+
+func _is_unicode_space(cp: int) -> bool:
+	return cp in UNICODE_SPACES or (cp >= 0x2000 and cp <= 0x200a)
+
+
+var _bad_run_cp: int = -1
+var _bad_run_at: int = -1
+
+
+## A character Godot's tokenizer refuses outright.
+func _bad_char(c: String) -> void:
+	var cp: int = c.unicode_at(0)
+	var in_run: bool = cp == _bad_run_cp and _i == _bad_run_at
+	_bad_run_cp = cp
+	_bad_run_at = _i + 1
+	if in_run:
+		_i += 1
+		return
+	if _is_unicode_space(cp):
+		diagnostics.error("Invalid white space character U+%04X." % cp, _line, _col(),
+			"this looks like a space and is not one: only a space or a tab separates code")
+	else:
+		diagnostics.error("Invalid character \"%s\" (U+%04X)." % [c, cp], _line, _col(),
+			"a name may hold Unicode letters, but not an emoji or a symbol")
 	_i += 1
-	_push(_T.OP, c, line, col)
 
 
 func _prev_ends_expr() -> bool:
@@ -505,10 +571,19 @@ func _contextual_is_name(i: int) -> bool:
 	return true
 
 
+## Godot 4 accepts UAX31 identifiers, and `String.is_valid_unicode_identifier()`
+## is the predicate its own tokenizer uses, so GATE accepts exactly what Godot does.
 func _is_word_start(c: String) -> bool:
-	return ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
-		or c.unicode_at(0) >= 0x80)
+	if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_":
+		return true
+	if c.unicode_at(0) < 0x80:
+		return false
+	return c.is_valid_unicode_identifier()
 
 
 func _is_word(c: String) -> bool:
-	return _is_word_start(c) or (c >= "0" and c <= "9")
+	if _is_word_start(c) or (c >= "0" and c <= "9"):
+		return true
+	if c.unicode_at(0) < 0x80:
+		return false
+	return ("a" + c).is_valid_unicode_identifier()

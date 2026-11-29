@@ -183,7 +183,8 @@ func compile(src_in: String, path: String, registry = null, defines = null) -> _
 	res.diagnostics = diags
 
 	var syms: Dictionary = defines if defines is Dictionary else GateDefines.table()
-	src = GatePreprocess.run(src, diags, syms)
+	var blanked: Dictionary = {}
+	src = GatePreprocess.run(src, diags, syms, blanked)
 
 	var lexer: GateLexer = GateLexer.new()
 	var tokens: Array[GateLexer._Token] = lexer.tokenize(src, diags)
@@ -191,6 +192,7 @@ func compile(src_in: String, path: String, registry = null, defines = null) -> _
 		registry.cross_file_type_names() if registry != null else {})
 
 	var parser: GateParser = GateParser.new()
+	parser.blanked_lines = blanked
 	if registry != null:
 		for gname in registry.generics:
 			parser.known_generics[gname] = true
@@ -289,18 +291,37 @@ func _scan_overload_owners(members: Array, owners: Dictionary, owner: String) ->
 			_scan_overload_owners(cd.members, owners, cd.name)
 
 
-func _scan_overloads(members: Array, map: Dictionary, _owner: String) -> void:
+func _scan_overloads(members: Array, map: Dictionary, _owner: String,
+		defaults_pass: bool = false) -> void:
 	for m in members:
 		if m is GateAST._FuncDecl:
 			var fd: GateAST._FuncDecl = m
 			if fd.mangled_name != "":
 				if not map.has(fd.name):
 					map[fd.name] = {}
+				var by: Dictionary = map[fd.name]
 				var rest: bool = (not fd.params.is_empty()
 					and (fd.params[fd.params.size() - 1] as GateAST._Param).is_rest)
-				map[fd.name][GateChecker.REST_ARITY if rest else fd.params.size()] = fd.mangled_name
+				if not defaults_pass:
+					by[GateChecker.REST_ARITY if rest else fd.params.size()] = fd.mangled_name
+				elif not rest:
+					for a in range(_required_arity(fd), fd.params.size()):
+						if not by.has(a):
+							by[a] = fd.mangled_name
 		elif m is GateAST._ClassDecl:
-			_scan_overloads((m as GateAST._ClassDecl).members, map, (m as GateAST._ClassDecl).name)
+			_scan_overloads((m as GateAST._ClassDecl).members, map,
+				(m as GateAST._ClassDecl).name, defaults_pass)
+	if not defaults_pass and _owner == "":
+		_scan_overloads(members, map, "", true)
+
+
+static func _required_arity(fd: GateAST._FuncDecl) -> int:
+	var required: int = 0
+	for p in fd.params:
+		var pp: GateAST._Param = p
+		if pp.default == null and not pp.is_rest:
+			required += 1
+	return required
 
 
 static func _registry_overloads(registry, path: String, map: Dictionary, owners: Dictionary) -> void:
@@ -328,6 +349,13 @@ static func _registry_overloads(registry, path: String, map: Dictionary, owners:
 				if not owners.has(fd.name):
 					owners[fd.name] = {}
 				owners[fd.name][String(cname)] = true
+			for pair2 in named:
+				var dfd: GateAST._FuncDecl = pair2[0]
+				if not dfd.params.is_empty() 						and (dfd.params[dfd.params.size() - 1] as GateAST._Param).is_rest:
+					continue
+				for a in range(_required_arity(dfd), dfd.params.size()):
+					if not (map[dfd.name] as Dictionary).has(a):
+						map[dfd.name][a] = pair2[1]
 
 
 static func _mangle_overloads(members: Array) -> Array:

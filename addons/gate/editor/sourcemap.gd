@@ -58,9 +58,21 @@ static func to_output(gate_path: String, gate_line: int) -> Dictionary:
 	if map.is_empty() or String(map["gate"]) != gate_path:
 		return NOTHING
 	var lines: Array = map["lines"]
+	var text: PackedStringArray = FileAccess.get_file_as_string(gd_path).split("
+")
+	var first: int = -1
 	for i in lines.size():
-		if int(lines[i]) == gate_line:
+		if int(lines[i]) != gate_line:
+			continue
+		if first < 0:
+			first = i
+		if i >= text.size():
+			continue
+		var t: String = text[i].strip_edges()
+		if t != "" and not t.begins_with("#"):
 			return {"gd": gd_path, "line": i + 1}
+	if first >= 0:
+		return {"gd": gd_path, "line": first + 1}
 	return NOTHING
 
 
